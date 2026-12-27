@@ -2300,7 +2300,7 @@ impl App {
         let Some(root) = self.repos.get(self.repo).map(|r| r.root.clone()) else { return };
         let remotes = git::git(&root, &["remote"]).unwrap_or_default();
         match remotes.lines().find(|r| *r == "origin").or(remotes.lines().next()) {
-            Some(r) => self.git("Publish", &["push", "-u", r, "HEAD"]),
+            Some(r) => self.publish_to(root, r.into()),
             None if bg::which("gh").is_some() => {
                 let items = vec![Item::new("New Private Repository on GitHub", "only you see it", 0xea75).data("private"), Item::new("New Public Repository on GitHub", "everybody sees it", 0xeb01).data("public"), Item::new("An Address…", "of an empty repository somewhere else", 0xea62)];
                 self.pick("Where this project goes", items, move |app, i| if i.data.is_empty() { app.publish_to_address() } else { app.look_before_github(vec![root.clone()], i.data == "private") });
@@ -2313,7 +2313,7 @@ impl App {
         self.ask_text("Address of the remote repository", "", |app, url| {
                 let Some(root) = app.repos.get(app.repo).map(|r| r.root.clone()) else { return };
                 match git::git(&root, &["remote", "add", "origin", "--", url.trim()]) {
-                    Ok(_) => app.git("Publish", &["push", "-u", "origin", "HEAD"]),
+                    Ok(_) => app.publish_to(root, "origin".into()),
                     Err(e) => app.note(&e),
                 }
             });

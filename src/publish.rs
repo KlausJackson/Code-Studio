@@ -19,6 +19,8 @@ struct Plan {
     ignore: Vec<String>,
     /// Files that stay here, with the reason.
     out: Vec<String>,
+    /// The repository of this name that the account has already.
+    there: Option<github::Own>,
     /// Files that are in the commits already but shouldn't be.
     bad: Vec<String>,
 }
@@ -130,6 +132,10 @@ fn put(p: &Plan, private: bool) -> Result<String, String> {
         git::git(d, &["add", "-A"])?;
         git::git(d, &["commit", "-q", "-m", "First commit"])?;
     }
+    if let Some(o) = &p.there {
+        git::link(d, &format!("https://github.com/{}.git", o.name)).map_err(|e| format!("it is linked to {}, but not uploaded: {e}", o.name))?;
+        return Ok(o.name.to_lowercase());
+    }
     let r = github::gh(&["repo", "create", &p.name, if private { "--private" } else { "--public" }, "--source", &bg::show(d), "--remote", "origin", "--push"]);
     let made = git::git(d, &["remote", "get-url", "origin"]).ok().and_then(|u| crate::projects::on_github(u.trim()));
     match (r, made) {
@@ -198,7 +204,19 @@ impl App {
         (self.git_task, self.git_locked) = (Some("GitHub".into()), true);
         self.redraw();
         bg::run(
-            move || (github::signed_in(), paths.into_iter().map(|p| (file_name(&p), plan(p))).collect::<Vec<_>>()),
+            move || {
+                let signed_in = github::signed_in();
+                let mut plans: Vec<_> = paths.into_iter().map(|p| (file_name(&p), plan(p))).collect();
+                let names: Vec<String> = plans.iter().filter_map(|p| p.1.as_ref().ok()).map(|p| p.name.clone()).collect();
+                if signed_in && !names.is_empty() {
+                    match github::own(&names) {
+                        Ok(l) => plans.iter_mut().filter_map(|p| p.1.as_mut().ok()).zip(l).for_each(|(p, o)| p.there = o),
+                        // Without knowing what is there, nothing goes there.
+                        Err(e) => plans.iter_mut().for_each(|p| p.1 = Err(format!("GitHub did not answer. {e}"))),
+                    }
+                }
+                (signed_in, plans)
+            },
             move |app, (signed_in, plans)| {
                 (app.git_task, app.git_locked) = (None, false);
                 app.redraw();
@@ -218,6 +236,12 @@ impl App {
                 }
                 let mut text: Vec<String> = good.iter().map(|p| {
                     let mut t = format!("• {}: {} files, {}", p.name, p.files, megabytes(p.size));
+                    if let Some(o) = &p.there {
+                        t += &match o.commits {
+                            0 => format!("\n   Goes into your empty repository {}, which stays {}", o.name, word(o.private)),
+                            n => format!("\n   Goes into your repository {}, which stays {}. It has {n} commit{} already: they are kept, files that are only there come here, and where both have a file, yours counts", o.name, word(o.private), if n == 1 { "" } else { "s" }),
+                        };
+                    }
                     if !p.out.is_empty() {
                         t += &format!("\n   Stays here (goes into .gitignore): {}", some(&p.out));
                     }
@@ -232,10 +256,92 @@ impl App {
                 if good.iter().any(|p| !p.fresh) {
                     text.push("Of those with commits, only what is committed is uploaded.".into());
                 }
-                let q = if let [p] = &good[..] { format!("Put {} on GitHub? It will be {}.", p.name, word(private)) } else { format!("Put {} projects on GitHub? They will be {}.", good.len(), word(private)) };
-                if win::ask(app.hwnd, &q, &text.join("\n"), false) == Some(true) {
-                    app.upload(good, private);
+                let one = good.len() == 1;
+                let taken = good.iter().filter(|p| p.there.is_some()).count();
+                let q = match &good[..] {
+                    [p] if taken == 1 => format!("You have a repository {} on GitHub already. Put this project into it?", p.name),
+                    [p] => format!("Put {} on GitHub? It will be {}.", p.name, word(private)),
+                    _ if taken == 0 => format!("Put {} projects on GitHub? They will be {}.", good.len(), word(private)),
+                    _ => format!("Put {} projects on GitHub? {taken} go into repositories you have already, new ones will be {}.", good.len(), word(private)),
+                };
+                if one && taken == 1 {
+                    text.push("No: make a new repository with another name.".into());
                 }
+                match win::ask(app.hwnd, &q, &text.join("\n"), one && taken == 1) {
+                    Some(true) => app.upload(good, private),
+                    Some(false) if one && taken == 1 => app.name_for_github(good.remove(0), private),
+                    _ => {}
+                }
+            },
+        );
+    }
+
+    fn name_for_github(&mut self, p: Plan, private: bool) {
+        self.note(&format!("Type another name for {} at the top", p.name));
+        self.ask_text("Name on GitHub", &format!("{}-2", p.name), move |app, name| {
+            if !name.trim().is_empty() {
+                app.upload(vec![Plan { name: repo_name(name.trim()), there: None, ..p.clone() }], private);
+            }
+        });
+    }
+
+    /// Pushes a branch the server does not know from here yet. If it has commits of its own, both are joined when the user agrees.
+    pub fn publish_to(&mut self, root: PathBuf, remote: String) {
+        if self.git_is_locked() {
+            return;
+        }
+        (self.git_task, self.git_locked) = (Some("Publish".into()), true);
+        self.redraw();
+        let (d, r) = (root.clone(), remote.clone());
+        bg::run(
+            move || {
+                let Err(e) = git::git(&d, &["push", "-u", &r, "HEAD"]) else { return Ok(None) };
+                // Refused, and not for another reason than commits that are not here?
+                match git::branch(&d).and_then(|b| Ok((git::ahead(&d, &r, &b)?, b))) {
+                    Ok((a, b)) if a.commits > 0 => Ok(Some((a, b))),
+                    _ => Err(e),
+                }
+            },
+            move |app, r| {
+                (app.git_task, app.git_locked) = (None, false);
+                match r {
+                    Ok(None) => {}
+                    Err(e) => app.note(&format!("Publish: {e}")),
+                    Ok(Some((a, b))) => {
+                        let mut t = vec!["They are kept. Nothing on the server is overwritten.".to_string()];
+                        if !a.files.is_empty() {
+                            t.push(format!("Files that come here: {}", some(&a.files)));
+                        }
+                        if a.unrelated {
+                            t.push("Where both have a file, yours counts.".into());
+                        }
+                        let q = format!("The server has {} commit{} that {} not here. Join them with yours and publish?", a.commits, if a.commits == 1 { "" } else { "s" }, if a.commits == 1 { "is" } else { "are" });
+                        if win::ask(app.hwnd, &q, &t.join("\n"), false) == Some(true) {
+                            app.join_server(root.clone(), remote.clone(), b);
+                        }
+                    }
+                }
+                app.git_refresh();
+                app.redraw();
+            },
+        );
+    }
+
+    fn join_server(&mut self, root: PathBuf, remote: String, branch: String) {
+        if self.git_is_locked() {
+            return;
+        }
+        self.save_all(false);
+        (self.git_task, self.git_locked) = (Some("Publish".into()), true);
+        bg::run(
+            move || git::join(&root, &remote, &branch),
+            |app, r| {
+                (app.git_task, app.git_locked) = (None, false);
+                app.note(&r.map_or_else(|e| format!("Publish: {e}"), |_| "Published, together with what was on the server".into()));
+                app.reload_from_disk();
+                app.refresh_tree();
+                app.git_refresh();
+                app.redraw();
             },
         );
     }
@@ -250,33 +356,23 @@ impl App {
             move || plans.into_iter().map(|p| (put(&p, private), p)).collect::<Vec<_>>(),
             move |app, done| {
                 (app.git_task, app.git_locked) = (None, false);
-                let mut taken = None;
                 let mut there = vec![];
                 for (r, p) in done {
                     match r {
                         Ok(n) => {
-                            app.manager.private.insert(n.clone(), private);
+                            app.manager.private.insert(n.clone(), p.there.as_ref().map_or(private, |o| o.private));
                             there.push(p.name);
                         }
-                        Err(e) if e.contains("already exists on this account") && taken.is_none() => taken = Some(p),
                         Err(e) => app.note(&format!("{}: {e}", p.name)),
                     }
                 }
                 if !there.is_empty() {
-                    app.note(&format!("On GitHub now, {}: {}", word(private), there.join(", ")));
+                    app.note(&format!("On GitHub now: {}", there.join(", ")));
                 }
                 app.save_projects();
                 app.load_projects();
                 app.git_refresh();
                 app.refresh_tree();
-                if let Some(p) = taken {
-                    app.note(&format!("You already have a {} on GitHub. Type another name for this one at the top", p.name));
-                    app.ask_text(&format!("You already have a {} on GitHub. Another name for this one", p.name), &format!("{}-2", p.name), move |app, name| {
-                        if !name.trim().is_empty() {
-                            app.upload(vec![Plan { name: repo_name(name.trim()), ..p.clone() }], private);
-                        }
-                    });
-                }
                 app.redraw();
             },
         );

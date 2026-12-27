@@ -73,6 +73,39 @@ pub fn visibility(names: &[String]) -> Result<HashMap<String, bool>, String> {
     Ok(known)
 }
 
+/// A repository of the user's own account.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Own {
+    /// `owner/name` as GitHub writes it.
+    pub name: String,
+    pub private: bool,
+    pub commits: u64,
+}
+
+fn own_question(names: &[String]) -> String {
+    let one = |(i, n): (usize, &String)| format!("a{i}:repository(name:\"{n}\",followRenames:false){{nameWithOwner isPrivate defaultBranchRef{{target{{... on Commit{{history{{totalCount}}}}}}}}}}");
+    format!("query={{viewer{{login {}}}}}", names.iter().enumerate().map(one).collect::<Vec<_>>().join(" "))
+}
+
+fn own_answer(text: &[u8], n: usize) -> Option<Vec<Option<Own>>> {
+    let v: serde_json::Value = serde_json::from_slice(text).ok()?;
+    let data = v["data"]["viewer"].as_object()?;
+    let one = |i| {
+        let r = data.get(&format!("a{i}"))?;
+        Some(Own { name: r["nameWithOwner"].as_str()?.into(), private: r["isPrivate"].as_bool()?, commits: r["defaultBranchRef"]["target"]["history"]["totalCount"].as_u64().unwrap_or(0) })
+    };
+    Some((0..n).map(one).collect())
+}
+
+/// Which of these names the user's account has already. Names must be checked before, as in `question`.
+pub fn own(names: &[String]) -> Result<Vec<Option<Own>>, String> {
+    let mut c = bg::command(&bg::which("gh").ok_or("gh was not found")?);
+    c.args(["api", "graphql", "-f", &own_question(names)]).env("GH_PROMPT_DISABLED", "1").stdin(std::process::Stdio::null());
+    // As above: a name that is not there counts as a failure.
+    let out = c.output().map_err(|e| e.to_string())?;
+    own_answer(&out.stdout, names.len()).ok_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_string())
+}
+
 impl App {
     /// Offers the repositories of the user's account, or any address.
     pub fn clone_repository(&mut self) {
@@ -163,6 +196,14 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert!(l[0].private && !l[1].private);
         assert_eq!((l[0].name.as_str(), l[0].pushed.as_str(), l[1].about.as_str()), ("a/b", "2026-01-02", ""));
+    }
+
+    #[test]
+    fn own_ones() {
+        let t = br#"{"data":{"viewer":{"login":"o","a0":{"nameWithOwner":"o/A","isPrivate":true,"defaultBranchRef":{"target":{"history":{"totalCount":3}}}},"a1":null,"a2":{"nameWithOwner":"o/E","isPrivate":false,"defaultBranchRef":null}}},"errors":[{"type":"NOT_FOUND"}]}"#;
+        let own = |name: &str, private, commits| Some(super::Own { name: name.into(), private, commits });
+        assert_eq!(super::own_answer(t, 3), Some(vec![own("o/A", true, 3), None, own("o/E", false, 0)]));
+        assert_eq!(super::own_answer(b"", 1), None);
     }
 
     #[test]

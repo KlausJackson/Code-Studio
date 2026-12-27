@@ -368,6 +368,70 @@ pub fn conflicts(text: &ropey::Rope) -> Vec<Conflict> {
     out
 }
 
+/// What a branch on the server has that is not here.
+pub struct Ahead {
+    pub commits: usize,
+    /// Files that are only there.
+    pub files: Vec<String>,
+    /// Both sides began on their own, as when the repository was made on the server's page.
+    pub unrelated: bool,
+}
+
+fn there(remote: &str, branch: &str) -> String {
+    format!("refs/remotes/{remote}/{branch}")
+}
+
+pub fn branch(root: &Path) -> Result<String, String> {
+    Ok(git(root, &["symbolic-ref", "--short", "HEAD"])?.trim().into())
+}
+
+/// Asks the server first.
+pub fn ahead(root: &Path, remote: &str, branch: &str) -> Result<Ahead, String> {
+    git(root, &["fetch", "-q", remote])?;
+    let at = there(remote, branch);
+    let names = |r: &str| git(root, &["ls-tree", "-r", "-z", "--name-only", r]).map(|t| t.split('\0').filter(|n| !n.is_empty()).map(String::from).collect::<Vec<_>>());
+    let own: std::collections::HashSet<String> = names("HEAD")?.into_iter().collect();
+    Ok(Ahead {
+        commits: git(root, &["rev-list", "--count", &format!("HEAD..{at}")])?.trim().parse().unwrap_or(0),
+        files: names(&at)?.into_iter().filter(|n| !own.contains(n)).collect(),
+        unrelated: git(root, &["merge-base", "HEAD", &at]).is_err(),
+    })
+}
+
+/// Brings the commits of a branch on the server and those here together, and pushes. Nothing is overwritten there.
+/// When both sides began on their own, the files here win where both have one; the others stay in the history.
+pub fn join(root: &Path, remote: &str, branch: &str) -> Result<(), String> {
+    let at = there(remote, branch);
+    if git(root, &["merge-base", "--is-ancestor", &at, "HEAD"]).is_err() {
+        let mut args = vec!["merge", "--no-edit"];
+        if git(root, &["merge-base", "HEAD", &at]).is_err() {
+            args.extend(["--allow-unrelated-histories", "-X", "ours"]);
+        }
+        args.push(&at);
+        if let Err(e) = git(root, &args) {
+            let conflict = git(root, &["rev-parse", "--verify", "-q", "MERGE_HEAD"]).is_ok();
+            return Err(if conflict { "both sides changed the same lines. Resolve the conflicts in Source Control, finish the merge and publish again".into() } else { e });
+        }
+    }
+    git(root, &["push", "-u", remote, &format!("HEAD:refs/heads/{branch}")]).map(|_| ())
+}
+
+/// Links a project without remotes to a repository that is on the server already, and uploads its commits there.
+pub fn link(root: &Path, url: &str) -> Result<(), String> {
+    git(root, &["remote", "add", "origin", "--", url])?;
+    let head = git(root, &["ls-remote", "--symref", "origin", "HEAD"])?;
+    let Some(main) = head.lines().find_map(|l| l.strip_prefix("ref: refs/heads/")?.strip_suffix("\tHEAD")) else {
+        // Nothing is in it yet.
+        return git(root, &["push", "-u", "origin", "HEAD"]).map(|_| ());
+    };
+    // The main branch has one name on both sides.
+    if branch(root)? != main {
+        git(root, &["branch", "-m", main])?;
+    }
+    git(root, &["fetch", "-q", "origin"])?;
+    join(root, "origin", main)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +474,61 @@ mod tests {
     fn conflict_markers() {
         let t = ropey::Rope::from_str("a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> x\nd\n=======\n");
         assert_eq!(conflicts(&t), [Conflict { start: 1, base: None, middle: 3, end: 5 }]);
+    }
+
+    #[test]
+    fn joins_what_is_on_the_server() {
+        let d = std::env::temp_dir().join(format!("cs-join-{}", std::process::id()));
+        let (bare, web, here) = (d.join("server.git"), d.join("web"), d.join("here"));
+        for p in [&bare, &web, &here] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let url = bare.to_string_lossy().into_owned();
+        let run = |at: &Path, args: &[&str]| git(at, args).unwrap();
+        let commit = |at: &Path, files: &[(&str, &str)]| {
+            files.iter().for_each(|f| std::fs::write(at.join(f.0), f.1).unwrap());
+            run(at, &["add", "-A"]);
+            run(at, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"]);
+        };
+        // Like a repository made on GitHub's page, with a main branch of another name.
+        run(&bare, &["init", "-q", "--bare", "-b", "master"]);
+        run(&web, &["init", "-q", "-b", "master"]);
+        commit(&web, &[("README.md", "# old\n"), ("LICENSE", "mit\n")]);
+        run(&web, &["push", "-q", &url, "master"]);
+        run(&here, &["init", "-q", "-b", "main"]);
+        run(&here, &["config", "user.name", "t"]);
+        run(&here, &["config", "user.email", "t@example.com"]);
+        commit(&here, &[("README.md", "# mine\nold\n"), ("a.rs", "1\n")]);
+        link(&here, &url).unwrap();
+        assert_eq!(run(&bare, &["show", "master:README.md"]), "# mine\nold\n");
+        assert_eq!(run(&bare, &["ls-tree", "--name-only", "master"]), "LICENSE\nREADME.md\na.rs\n");
+        assert_eq!(run(&bare, &["rev-list", "--count", "master"]).trim(), "3");
+        assert_eq!(branch(&here).unwrap(), "master");
+        assert!(here.join("LICENSE").exists());
+        // Somebody pushes meanwhile: other files are joined, the same lines are left to the user.
+        run(&web, &["pull", "-q", &url, "master"]);
+        commit(&web, &[("b.rs", "2\n")]);
+        run(&web, &["push", "-q", &url, "master"]);
+        commit(&here, &[("a.rs", "3\n")]);
+        let a = ahead(&here, "origin", "master").unwrap();
+        assert_eq!((a.commits, a.files, a.unrelated), (1, vec!["b.rs".to_string()], false));
+        join(&here, "origin", "master").unwrap();
+        run(&web, &["pull", "-q", &url, "master"]);
+        commit(&web, &[("a.rs", "4\n")]);
+        run(&web, &["push", "-q", &url, "master"]);
+        commit(&here, &[("a.rs", "5\n")]);
+        ahead(&here, "origin", "master").unwrap();
+        assert!(join(&here, "origin", "master").unwrap_err().contains("conflicts"));
+        assert_eq!(run(&bare, &["show", "master:a.rs"]), "4\n");
+        // One that is still empty.
+        let (new, two) = (d.join("new.git"), d.join("two"));
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        run(&new, &["init", "-q", "--bare", "-b", "main"]);
+        run(&two, &["init", "-q", "-b", "main"]);
+        commit(&two, &[("x", "1")]);
+        link(&two, &new.to_string_lossy()).unwrap();
+        assert_eq!(run(&new, &["rev-list", "--count", "main"]).trim(), "1");
+        std::fs::remove_dir_all(d).unwrap();
     }
 }
