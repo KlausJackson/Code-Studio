@@ -1,0 +1,96 @@
+<!DOCTYPE html><meta charset="utf-8"><style>
+:root{color-scheme:light}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:%BACK%;color:%FORE%;font:14px "Segoe UI",sans-serif;user-select:none}
+body{display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:6px;padding:6px 12px;min-height:42px;border-bottom:1px solid %LINE%;flex-wrap:wrap}
+button{font:inherit;color:inherit;background:none;border:1px solid %LINE%;border-radius:5px;padding:3px 11px;cursor:pointer}
+button:hover{background:#8883}button.on{background:#0e639c;border-color:#0e639c;color:#fff}
+.gap{flex:1}.key{display:inline-flex;align-items:center;gap:5px;margin-left:10px}.key i{width:12px;height:12px;border-radius:3px}
+main{flex:1;display:flex;min-height:0}
+section{flex:1;min-width:0;display:flex;flex-direction:column}section+section{border-left:1px solid %LINE%}
+h2{font-size:13px;font-weight:600;margin:0;padding:5px 12px;opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.view{flex:1;position:relative;overflow:hidden;background:#fff;cursor:grab;color:#555}
+.view.moving{cursor:grabbing}.view>img{position:absolute;transform-origin:0 0;max-width:none;image-rendering:auto}
+.view>div.graph{position:absolute;inset:0;overflow:hidden}.none{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:20px;text-align:center}
+.photo{background:repeating-conic-gradient(#ddd 0 25%,#fff 0 50%) 0 0/20px 20px}
+</style>
+<header id="bar"><span id="pages" style="display:contents"></span><span class="gap"></span><span id="keys"></span>
+<button id="out" title="Zoom out">−</button><button id="fit" title="Show everything">Fit</button><button id="in" title="Zoom in">+</button></header>
+<main><section><h2 id="t0"></h2><div class="view" id="v0"></div></section><section><h2 id="t1"></h2><div class="view" id="v1"></div></section></main>
+<script>
+const host=chrome.webview,$=i=>document.getElementById(i),V=[$('v0'),$('v1')];
+const BASE='%BASE%';
+let at={x:0,y:0,s:1},sides=[],draw=()=>{},fitNow=()=>{},moved=false;
+const none=(v,t)=>{v.innerHTML='';const d=document.createElement('div');d.className='none';d.textContent=t;v.append(d)};
+const size=()=>({w:V[0].clientWidth,h:V[0].clientHeight});
+// Shows the box that holds both versions.
+function fit(b){const z=size(),m=24;if(!b||!(b.w>0)||!(b.h>0))return;
+ at.s=Math.min((z.w-2*m)/b.w,(z.h-2*m)/b.h,2);if(!(at.s>0))at.s=.1;
+ at.x=(z.w-b.w*at.s)/2-b.x*at.s;at.y=(z.h-b.h*at.s)/2-b.y*at.s;draw()}
+function zoom(k,x,y){moved=true;const z=size();x??=z.w/2;y??=z.h/2;const s=Math.min(20,Math.max(.03,at.s*k));k=s/at.s;at={x:x-(x-at.x)*k,y:y-(y-at.y)*k,s};draw()}
+$('in').onclick=()=>zoom(1.25);$('out').onclick=()=>zoom(.8);$('fit').onclick=()=>{moved=false;fitNow()};
+let frame=0;const later=()=>{frame||=requestAnimationFrame(()=>{frame=0;draw()})};
+for(const v of V){
+ v.addEventListener('wheel',e=>{e.preventDefault();const r=v.getBoundingClientRect();
+  if(e.shiftKey){moved=true;at.x-=e.deltaY;later()}else zoom(Math.exp(-e.deltaY/600),e.clientX-r.left,e.clientY-r.top)},{passive:false,capture:true});
+ v.addEventListener('pointerdown',e=>{e.preventDefault();e.stopPropagation();v.setPointerCapture(e.pointerId);v.classList.add('moving');let x=e.clientX,y=e.clientY;
+  v.onpointermove=e=>{moved=true;at.x+=e.clientX-x;at.y+=e.clientY-y;x=e.clientX;y=e.clientY;later()};
+  v.onpointerup=v.onpointercancel=()=>{v.onpointermove=null;v.classList.remove('moving')}},true)}
+// Until somebody moves the picture, it fills the room there is.
+addEventListener('resize',()=>moved?later():fitNow());
+
+function pictures(m){
+ const show=()=>sides.forEach(i=>{if(i)i.style.transform=`translate(${at.x}px,${at.y}px) scale(${at.s})`});draw=show;
+ const load=[m.left,m.right].map((u,i)=>new Promise(ok=>{const v=V[i];v.classList.add('photo');if(!u){v.classList.remove('photo');none(v,i?'Deleted':'Did not exist yet');return ok(null)}
+  const p=new Image;p.draggable=false;p.onload=()=>{v.append(p);$('t'+i).textContent+=` · ${p.naturalWidth} × ${p.naturalHeight}`;ok(p)};p.onerror=()=>{none(v,'This picture can’t be shown');ok(null)};p.src=u}));
+ Promise.all(load).then(a=>{sides=a;const w=Math.max(...a.map(p=>p?p.naturalWidth:0)),h=Math.max(...a.map(p=>p?p.naturalHeight:0));fitNow=()=>fit({x:0,y:0,w,h});fitNow()})}
+
+// The pages of a file: name, id, and the model inside.
+function pagesOf(text){if(!text)return[];
+ const doc=new DOMParser().parseFromString(text,'text/xml'),root=doc.documentElement;
+ if(root.nodeName==='mxGraphModel')return[{id:'',name:'Page-1',node:root}];
+ return[...root.getElementsByTagName('diagram')].map((d,i)=>{let node=d.getElementsByTagName('mxGraphModel')[0];
+  if(!node){const t=d.textContent.trim();if(t)node=new DOMParser().parseFromString(Graph.decompress(t),'text/xml').documentElement}
+  // Pages use the same ids, and the codec looks them up in the whole document: each page gets one of its own.
+  else node=new DOMParser().parseFromString(new XMLSerializer().serializeToString(node),'text/xml').documentElement;
+  return{id:d.getAttribute('id')||'',name:d.getAttribute('name')||`Page-${i+1}`,node}})}
+// Each cell as text, to tell what differs. A user object holds its cell.
+function cellsOf(node){const m=new Map;if(!node)return m;const root=node.getElementsByTagName('root')[0];
+ for(const e of root?root.children:[]){const id=e.getAttribute('id');if(id)m.set(id,new XMLSerializer().serializeToString(e).replace(/\s+/g,' '))}return m}
+
+function diagrams(m){
+ const A=pagesOf(m.left),B=pagesOf(m.right),used=new Set,list=[];
+ for(const b of B){const a=A.find(a=>!used.has(a)&&a.id===b.id)||A.find(a=>!used.has(a)&&a.name===b.name&&!B.some(x=>x.id===a.id));if(a)used.add(a);list.push([a,b])}
+ for(const a of A)if(!used.has(a))list.push([a,null]);
+ const differs=([a,b])=>{if(!a||!b)return true;const x=cellsOf(a.node),y=cellsOf(b.node);return x.size!==y.size||[...x].some(([k,v])=>y.get(k)!==v)};
+ const changed=list.map(differs);
+ const show=n=>{moved=false;[...$('pages').children].forEach((b,i)=>b.classList.toggle('on',i===n));
+  const pair=list[n]||[],cells=pair.map(p=>cellsOf(p&&p.node));let boxes=[];
+  sides=pair.map((p,i)=>{const v=V[i];v.innerHTML='';
+   if(!p||!p.node){none(v,i?'This page was deleted':'This page did not exist yet');return null}
+   const d=document.createElement('div');d.className='graph';v.append(d);
+   const g=new Graph(d);g.setEnabled(false);g.setTooltips(false);g.foldingEnabled=false;g.pageVisible=false;d.style.overflow='hidden';
+   g.getModel().beginUpdate();try{new mxCodec(p.node.ownerDocument).decode(p.node,g.getModel())}finally{g.getModel().endUpdate()}
+   const bg=p.node.getAttribute('background');v.style.background=bg&&bg!=='none'&&CSS.supports('color',bg)?bg:'#fff';
+   g.view.rendering=true;g.refresh();const b=g.getGraphBounds(),s=g.view.scale,t=g.view.translate;
+   if(b.width>0)boxes.push({x:b.x/s-t.x,y:b.y/s-t.y,w:b.width/s,h:b.height/s});
+   if(changed[n]&&pair[0]&&pair[1])for(const[id,x]of cells[i]){const o=cells[1-i].get(id);if(o===x)continue;const c=g.getModel().getCell(id),st=c&&g.view.getState(c);if(!st)continue;
+    const h=new mxCellHighlight(g,o===undefined?(i?'#1a9e4b':'#d63333'):'#e08a00',3,false);h.highlight(st)}
+   return g});
+  draw=()=>sides.forEach(g=>{if(g)g.view.scaleAndTranslate(at.s,at.x/at.s,at.y/at.s)});
+  fitNow=()=>{if(!boxes.length)return;const x=Math.min(...boxes.map(b=>b.x)),y=Math.min(...boxes.map(b=>b.y));fit({x,y,w:Math.max(...boxes.map(b=>b.x+b.w))-x,h:Math.max(...boxes.map(b=>b.y+b.h))-y})};fitNow()};
+ list.forEach(([a,b],i)=>{const k=document.createElement('button');k.textContent=(b||a).name+(changed[i]&&list.length>1?' •':'');if(changed[i])k.title='This page changed';k.onclick=()=>show(i);$('pages').append(k)});
+ for(const[c,t]of[['#1a9e4b','new'],['#e08a00','changed'],['#d63333','deleted']]){const k=document.createElement('span');k.className='key';k.innerHTML=`<i style="background:${c}"></i>${t}`;$('keys').append(k)}
+ show(Math.max(0,changed.indexOf(true)))}
+
+host.addEventListener('message',e=>{const m=e.data;if(m.t!=='compare')return;$('t0').textContent=m.from;$('t1').textContent=m.to;
+ if(m.picture)return pictures(m);
+ window.DRAWIO_BASE_URL=BASE;window.DRAWIO_SERVER_URL=BASE+'/';window.DRAWIO_VIEWER_URL='';window.DRAW_MATH_URL=BASE+'/math4/es5';window.PROXY_URL='';window.STYLE_PATH=BASE+'/styles';window.SHAPES_PATH=BASE+'/shapes';window.STENCIL_PATH=BASE+'/stencils';window.GRAPH_IMAGE_PATH=BASE+'/img';window.mxImageBasePath=BASE+'/mxgraph/images';window.mxBasePath=BASE+'/mxgraph';window.mxLoadStylesheets=false;window.onDrawioViewerLoad=()=>{};
+ const s=document.createElement('script');s.src=BASE+'/js/viewer-static.min.js';
+ const show=()=>{try{diagrams(m)}catch(x){V.forEach(v=>none(v,'This diagram can’t be shown: '+x.message))}};
+ // The shapes of AWS, Cisco and the like are in a file of their own.
+ s.onload=()=>{if(BASE!=='https://drawio.example'||!/mxgraph\./.test((m.left||'')+(m.right||'')))return show();const t=document.createElement('script');t.src=BASE+'/js/stencils.min.js';t.onload=t.onerror=show;document.head.append(t)};
+ s.onerror=()=>V.forEach(v=>none(v,'draw.io could not be loaded'));document.head.append(s)});
+host.postMessage({t:'hello'});
+</script>

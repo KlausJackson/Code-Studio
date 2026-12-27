@@ -1,0 +1,51 @@
+[package]
+name = "code-studio"
+version = "0.1.0"
+edition = "2024"
+description = "A light, native code editor that uses VS Code themes, grammars and language servers"
+license = "MIT"
+
+[dependencies]
+alacritty_terminal = "0.26"
+ignore = "0.4"
+miniz_oxide = "0.8"
+notify = "8"
+onig = { version = "6.5", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+regex = "1"
+resvg = { version = "0.45", default-features = false }
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
+serde_json = "1"
+similar = "2"
+unicode-width = "0.2"
+webview2-com = "0.39"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging",
+    "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_JobObjects", "Win32_Security", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory",
+    "Win32_System_Ole", "Win32_System_Registry", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Controls",
+    "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
+] }
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2
+
+# Quick rebuilds while working: cargo build --profile fast
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false
+debug-assertions = true
+overflow-checks = true
