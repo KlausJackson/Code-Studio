@@ -18,10 +18,14 @@ enum Answer {
     List(String, Vec<Remote>),
 }
 
-fn gh(args: &[&str]) -> Result<String, String> {
+pub fn gh(args: &[&str]) -> Result<String, String> {
     let mut c = bg::command(&bg::which("gh").ok_or("gh was not found")?);
     c.args(args).env("GH_PROMPT_DISABLED", "1");
     bg::output(c, None).map(|o| String::from_utf8_lossy(&o).into_owned())
+}
+
+pub fn signed_in() -> bool {
+    gh(&["auth", "token", "--hostname", "github.com"]).is_ok()
 }
 
 fn parse(text: &str) -> Vec<Remote> {
@@ -34,7 +38,7 @@ fn parse(text: &str) -> Vec<Remote> {
 }
 
 fn ask_github() -> Answer {
-    if gh(&["auth", "token", "--hostname", "github.com"]).is_err() {
+    if !signed_in() {
         return Answer::SignedOut;
     }
     // Own ones, those one works on with others, and those of organizations.

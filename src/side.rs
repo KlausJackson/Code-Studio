@@ -105,7 +105,7 @@ impl App {
             }
             Side::Git => {
                 self.button(g, head.cut_right(bw), 0xea7c, "More", icon, |app| {
-                    let ids = ["git.pull", "git.push", "git.fetch", "git.sync", "-", "git.checkout", "git.branch", "git.merge", "git.deleteBranch", "git.mergeAbort", "-", "git.stash", "git.stashPop", "-", "git.undoCommit", "git.amend", "-", "git.fileHistory", "-", "git.clone", "github.signIn"];
+                    let ids = ["git.pull", "git.push", "git.fetch", "git.sync", "-", "git.checkout", "git.branch", "git.merge", "git.deleteBranch", "git.mergeAbort", "-", "git.stash", "git.stashPop", "-", "git.undoCommit", "git.amend", "-", "git.fileHistory", "-", "git.clone", "github.publish", "github.signIn"];
                     let m = ids.iter().map(|i| if *i == "-" { line() } else { app.menu_cmd(i) }).collect();
                     app.popup(m);
                 });
@@ -120,8 +120,14 @@ impl App {
                     let m = m.collect();
                     app.popup(m);
                 });
-                let busy = self.git_locked;
-                self.button(g, head.cut_right(bw), 0xeab2, if busy { "Git is at work" } else { "Commit (Ctrl+Enter)" }, if busy { with_alpha(icon, 90) } else { icon }, |app| if !app.git_locked { app.commit() });
+                let off = if self.git_locked { Some("Git is at work") } else { self.nothing_to_commit().then_some("Nothing to commit") };
+                let b = head.cut_right(bw);
+                if let Some(why) = off {
+                    self.hit(b, why, |_| ());
+                    g.icon(Family::Icons, self.cfg.ui * 1.12, b, 0xeab2, with_alpha(icon, 90));
+                } else {
+                    self.button(g, b, 0xeab2, "Commit (Ctrl+Enter)", icon, |app| app.commit());
+                }
             }
             Side::Search => {
                 self.button(g, head.cut_right(bw), 0xeabf, "Clear", icon, |app| {
@@ -135,8 +141,9 @@ impl App {
             Side::Projects => {
                 self.button(g, head.cut_right(bw), 0xeb37, "Look again on this computer", icon, |app| app.load_projects());
                 self.button(g, head.cut_right(bw), 0xea84, "Ask GitHub again what is public and private", icon, |app| app.ask_visibility());
-                self.button(g, head.cut_right(bw), 0xea80, "Add a folder that holds projects", icon, |app| app.add_project_folder());
+                self.button(g, head.cut_right(bw), 0xea80, "Add a project, or a folder that holds projects", icon, |app| app.add_project_folder());
                 self.button(g, head.cut_right(bw), 0xeb3e, "Clone Repository…", icon, |app| app.run("git.clone"));
+                self.button(g, head.cut_right(bw), 0xeac3, "Put projects on GitHub…", icon, |app| app.put_many_on_github());
             }
             Side::Media => self.button(g, head.cut_right(bw), 0xeb37, "Look again", icon, |app| app.load_media()),
             Side::Agents => self.button(g, head.cut_right(bw), 0xeb37, "Look again", icon, |app| app.find_agents()),
@@ -888,6 +895,8 @@ impl App {
         } else if x.changes.is_empty() && x.staged.is_empty() && x.conflicts.is_empty() && x.ahead + x.behind > 0 {
             let t = format!("Sync Changes {}↓ {}↑", x.behind, x.ahead);
             self.push_button(g, bar, &t, true, |app| app.sync());
+        } else if self.nothing_to_commit() {
+            self.dead_button(g, bar, "Commit");
         } else {
             self.push_button(g, bar, "Commit", true, |app| app.commit());
         }

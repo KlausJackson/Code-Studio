@@ -17,7 +17,11 @@ use windows::{
             Ole::CF_UNICODETEXT,
             Registry::*,
         },
-        UI::{Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, GetFocus, SetFocus, VK_LBUTTON},
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::{BOOL, HSTRING, PCWSTR, w},
 };
@@ -130,6 +134,19 @@ pub fn file_dialog(h: HWND, title: &str, dir: Option<&PathBuf>) -> Vec<PathBuf> 
 
 pub fn folder_dialog(h: HWND, title: &str) -> Option<PathBuf> {
     open_dialog(h, title, None, FOS_PICKFOLDERS).pop()
+}
+
+/// Takes the keyboard back from a page, if this window is the one in use.
+pub fn take_keyboard(h: HWND) {
+    unsafe {
+        if GetForegroundWindow() == h && GetFocus() != h {
+            let _ = SetFocus(Some(h));
+        }
+    }
+}
+
+pub fn mouse_is_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
 }
 
 /// Moves a file or folder to the Recycle Bin.

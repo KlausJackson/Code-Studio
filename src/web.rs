@@ -26,6 +26,8 @@ pub enum Page {
     Url(String),
     /// A program of its own, which goes on working while its tab is hidden.
     Site(String),
+    /// A page on the internet, where links stay in the tab.
+    Web(String),
     /// A page with relative links into a folder.
     Html { html: String, folder: PathBuf },
 }
@@ -152,14 +154,23 @@ unsafe fn setup(id: u32, controller: &ICoreWebView2Controller, page: &Page) -> w
             })),
             &mut token,
         )?;
+        let inside = matches!(page, Page::Web(_));
+        // Nobody on the internet has anything to say to the editor.
+        s.SetIsWebMessageEnabled(!inside)?;
         // Links leave the preview for the real browser. Those of the copy buttons are for the editor itself.
         web.add_NewWindowRequested(
-            &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+            &NewWindowRequestedEventHandler::create(Box::new(move |from, args| {
                 let args = args.ok_or(windows::core::Error::from(E_POINTER))?;
                 args.SetHandled(true)?;
                 let mut uri = PWSTR::null();
                 args.Uri(&mut uri)?;
                 let uri = taken(uri);
+                if let (true, Some(web)) = (inside && uri.starts_with("http"), from) {
+                    return web.Navigate(&HSTRING::from(uri.as_str()));
+                }
+                if inside {
+                    return Ok(());
+                }
                 bg::post(move |app| match uri.strip_prefix(COPY).map(|n| n.parse()) {
                     Some(n) => app.copy_block(id, n.unwrap_or(usize::MAX)),
                     None => app.open_link(&uri),
@@ -218,7 +229,7 @@ unsafe fn setup(id: u32, controller: &ICoreWebView2Controller, page: &Page) -> w
                 let page = include_str!("compare.html").replace("%BASE%", base).replace("%BACK%", &h(bg)).replace("%FORE%", &h(fg)).replace("%LINE%", &h(line));
                 web.NavigateToString(&HSTRING::from(page))?;
             }
-            Page::Url(u) | Page::Site(u) => web.Navigate(&HSTRING::from(u.as_str()))?,
+            Page::Url(u) | Page::Site(u) | Page::Web(u) => web.Navigate(&HSTRING::from(u.as_str()))?,
             Page::Html { html, folder } => {
                 // Markdown may hold any HTML, but a preview has no need to run it.
                 s.SetIsScriptEnabled(false)?;
@@ -255,6 +266,14 @@ pub fn set_html(id: u32, html: &str) {
     VIEWS.with_borrow(|v| {
         if let Some(Slot::Ready(v)) = v.get(&id) {
             let _ = unsafe { v.web.NavigateToString(&HSTRING::from(html)) };
+        }
+    });
+}
+
+pub fn go(id: u32, url: &str) {
+    VIEWS.with_borrow(|v| {
+        if let Some(Slot::Ready(v)) = v.get(&id) {
+            let _ = unsafe { v.web.Navigate(&HSTRING::from(url)) };
         }
     });
 }

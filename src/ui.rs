@@ -107,7 +107,7 @@ pub struct TextBox {
 pub const CLEAR: f32 = 20.0;
 
 /// The icons at the left: name in the settings, view, icon, label, tip, and the command that also moves the keyboard there.
-pub const BAR: [(&str, Option<Side>, u32, &str, &str, &str); 9] = [
+pub const BAR: [(&str, Option<Side>, u32, &str, &str, &str); 11] = [
     ("explorer", Some(Side::Files), 0xeaf0, "Explorer", "Explorer (Ctrl+Shift+E)", "workbench.view.explorer"),
     ("search", Some(Side::Search), 0xea6d, "Search", "Search (Ctrl+Shift+F)", "workbench.view.search"),
     ("git", Some(Side::Git), 0xea68, "Source Control", "Source Control (Ctrl+Shift+G)", "workbench.view.scm"),
@@ -116,7 +116,9 @@ pub const BAR: [(&str, Option<Side>, u32, &str, &str, &str); 9] = [
     ("agents", Some(Side::Agents), 0xec20, "AI Agents", "AI Agents (Ctrl+Alt+A)", "codeStudio.view.agents"),
     ("media", Some(Side::Media), 0xeaea, "Pictures and Videos", "Pictures and videos: make icons and GIFs", "codeStudio.view.media"),
     ("extensions", Some(Side::Extensions), 0xeae6, "Extensions", "Extensions (Ctrl+Shift+X)", "workbench.view.extensions"),
-    ("llama", None, 0xec4f, "llama-ui", "llama-ui: chat with the model on this computer. Right click to stop its server", ""),
+    ("llama", None, 0xec4f, "llama-ui", "llama-ui: chat with the model on this computer. Right click to stop its server", "codeStudio.openLlama"),
+    ("github", None, 0xea84, "GitHub", "Your page on GitHub", "codeStudio.openGithub"),
+    ("portfolio", None, 0xeaac, "Portfolio", "Your portfolio", "codeStudio.openPortfolio"),
 ];
 
 /// The order of `BAR` with the names the user has put in order. One that is missing there comes after the one it usually follows.
@@ -696,10 +698,10 @@ impl App {
             }
             let b = r.cut_top(self.px(48.0));
             self.icon_rects.push((b, item));
-            // The page of llama-ui is no view of the side bar, so it has no line at its left.
+            // A page is no view of the side bar, so it has no line at its left.
             let (on, page) = match side {
                 Some(_) => (self.side == side, false),
-                None => (false, self.tab().is_some_and(|t| t.title == "llama-ui" && matches!(&t.body, Body::Web(_)))),
+                None => (false, self.tab().is_some_and(|t| t.title == BAR[item].3 && matches!(&t.body, Body::Web(_)))),
             };
             let n = if side == Some(Side::Git) { changes } else { 0 };
             let hot = self.hit(b, tip, move |app| app.drag = Some(Drag::Icon { item, y: app.mouse.1, moved: false })) || page || dragged;
@@ -735,7 +737,7 @@ impl App {
     /// What a click on an icon of the bar at the left does.
     fn bar_click(&mut self, item: usize) {
         let (_, side, _, _, _, id) = BAR[item];
-        if side.is_some() && self.side == side { self.run("workbench.action.toggleSidebarVisibility") } else if side.is_some() { self.run(id) } else { self.open_llama() }
+        if side.is_some() && self.side == side { self.run("workbench.action.toggleSidebarVisibility") } else { self.run(id) }
     }
 
     /// Hides or shows an icon of the bar at the left.
@@ -759,7 +761,7 @@ impl App {
         let mut m = vec![];
         if let Some(i) = item {
             if BAR[i].1.is_none() {
-                m = self.llama_menu();
+                m = if BAR[i].0 == "llama" { self.llama_menu() } else { self.page_menu(BAR[i].3) };
                 m.push(line());
             }
             if !self.cfg.bar_hidden.contains(&i) {
@@ -1551,6 +1553,6 @@ mod tests {
         let usual: Vec<&str> = BAR.iter().map(|b| b.0).collect();
         assert_eq!(order(&[]), usual);
         // Unknown and repeated names don't count, and missing ones follow their usual neighbour.
-        assert_eq!(order(&["llama", "git", "nonsense", "git", "explorer"]), ["llama", "git", "projects", "platformio", "agents", "media", "extensions", "explorer", "search"]);
+        assert_eq!(order(&["llama", "git", "nonsense", "git", "explorer"]), ["llama", "github", "portfolio", "git", "projects", "platformio", "agents", "media", "extensions", "explorer", "search"]);
     }
 }

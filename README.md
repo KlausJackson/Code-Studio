@@ -1,6 +1,6 @@
 # Code Studio
 
-A light code editor for Windows, written in Rust. It looks and behaves like VS Code where that matters, and leaves out the rest. It draws its own window (Win32 and DirectWrite), so there is no browser engine behind the editor. WebView2 runs only while a draw.io, PDF, preview or llama-ui tab is open.
+A light code editor for Windows, written in Rust. It looks and behaves like VS Code where that matters, and leaves out the rest. It draws its own window (Win32 and DirectWrite), so there is no browser engine behind the editor. WebView2 runs only while a draw.io, PDF, preview, llama-ui, GitHub or portfolio tab is open.
 
 ## What it does
 
@@ -9,7 +9,7 @@ A light code editor for Windows, written in Rust. It looks and behaves like VS C
 - Timeline of the selected file: its commits, a copy from each save (also when another program changed it while it was open), and the copies VS Code made. Compare them or put one back
 - Code map beside the text (View > Code Map)
 - Syntax colouring with VS Code's own grammars, folding, bracket pairs, indent guides, several cursors, snippets
-- *Project Manager* in the side bar (Ctrl+Alt+R): every Git project below `codeStudio.projectFolders` (or Project Manager's `projectManager.git.baseFolders`), marked and filtered as public, private or local. Click to switch, pin, open in a new window, clone. Whether a project is public comes from GitHub through `gh`: one request the first time, then only with the GitHub button
+- *Project Manager* in the side bar (Ctrl+Alt+R): every Git project below `codeStudio.projectFolders` (or Project Manager's `projectManager.git.baseFolders`), and folders added there that have no Git (yet), marked and filtered as public, private or local. Click to switch, pin, open in a new window, clone. Whether a project is public comes from GitHub through `gh`: one request the first time, then only with the GitHub button. A project that is only here goes to GitHub with one button (it makes the first commit and the repository, links them and pushes; files over 100 MB and files with keys stay out), several at once with the button at the top, and another button switches a repository between public and private
 - The icons at the left can be dragged into another order. A right click hides and shows them
 - *Pictures and Videos* in the side bar, and a right click on a file: an `.ico` from a picture (16 to 256 pixels), a GIF from a video (needs `ffmpeg`), one or many at once. Always new files, the originals are not touched
 - Selecting a word marks every other place with it, in the text and on the code map
@@ -22,6 +22,7 @@ A light code editor for Windows, written in Rust. It looks and behaves like VS C
 - LaTeX with the TeX distribution on the computer: *Run* builds with `latexmk` and shows the PDF beside the text, errors go to their lines, formatting uses `latexindent`. `% !TEX root` and `% !TEX program` count. Every `\section` has a colour of its own in the editor (`"codeStudio.latexSectionColors": false` turns it off)
 - GitHub: sign in and clone your repositories from a list (needs GitHub's program `gh`, which keeps the login)
 - AI agents: `pi` and `goose` run in a terminal in the open folder and can be told about the open file or the selection. llama-ui opens in a tab (`codeStudio.llamaUrl`, `http://127.0.0.1:9931/` by default)
+- Two icons at the left open your GitHub page and your portfolio in a tab (`codeStudio.githubUrl`, `codeStudio.portfolioUrl`)
 - Formatting with the tools of the extensions, plus its own for XML and for HTML texts that are spread over lines
 - draw.io diagrams (needs the *Draw.io Integration* extension): edit them, choose the look of draw.io in the status bar, and compare versions as pictures or as text
 - Markdown (with a copy button on code) and PDF preview, pictures, which can be compared too

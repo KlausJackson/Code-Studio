@@ -36,8 +36,11 @@ pub const TEMPLATE: &str = r#"// Code Studio settings. Names are the same as in 
 	// "terminal.integrated.fontSize": 15,
 
 	// The icons at the left. Easier: drag them, or right click on them
-	// "codeStudio.sideBarOrder": ["explorer", "search", "git", "projects", "platformio", "agents", "media", "extensions", "llama"],
+	// "codeStudio.sideBarOrder": ["explorer", "search", "git", "projects", "platformio", "agents", "media", "extensions", "llama", "github", "portfolio"],
 	// "codeStudio.sideBarHidden": [],
+	// The pages that two of them open
+	// "codeStudio.githubUrl": "https://github.com/klausjackson",
+	// "codeStudio.portfolioUrl": "https://klausjackson.github.io/portfolio/",
 
 	// A colour for every section of a LaTeX file
 	// "codeStudio.latexSectionColors": true,

@@ -123,6 +123,8 @@ impl App {
                 self.focus_field(Field::Projects);
                 self.load_projects();
             }
+            "codeStudio.openGithub" => self.open_page("GitHub"),
+            "codeStudio.openPortfolio" => self.open_page("Portfolio"),
             "codeStudio.view.media" => {
                 self.show_side(Side::Media);
                 self.load_media();
@@ -495,6 +497,7 @@ impl App {
                 }
             }
             "git.clone" => self.clone_repository(),
+            "github.publish" => self.put_many_on_github(),
             "github.signIn" => self.github_sign_in(),
             "codeStudio.toggleBranches" => {
                 self.log_all = !self.log_all;
@@ -586,6 +589,7 @@ impl App {
     pub fn focus_field(&mut self, f: Field) {
         self.inputs.entry(f).or_default();
         self.focus = Focus::Field(f);
+        win::take_keyboard(self.hwnd);
         self.wake_caret();
         self.redraw();
     }

@@ -157,15 +157,46 @@ impl App {
 
     // --- pages of local programs ---
 
+    /// The address of one of the user's own pages on the internet, by the title of its tab.
+    fn page_url(&self, title: &str) -> String {
+        let (key, usual) = if title == "GitHub" { ("codeStudio.githubUrl", "https://github.com/klausjackson") } else { ("codeStudio.portfolioUrl", "https://klausjackson.github.io/portfolio/") };
+        self.settings.trusted(key).as_str().filter(|u| u.starts_with("https://") || u.starts_with("http://")).unwrap_or(usual).into()
+    }
+
+    pub fn open_page(&mut self, title: &str) {
+        let url = self.page_url(title);
+        self.open_tab_of(title, web::Page::Web(url));
+    }
+
+    /// The menu of the icon of such a page.
+    pub fn page_menu(&mut self, title: &'static str) -> Vec<MenuItem> {
+        let one = |label: String, f: Box<dyn Fn(&mut App)>| MenuItem { label, key: String::new(), run: Some(f.into()) };
+        let mut m = vec![one(format!("Open {title}"), Box::new(move |app| app.open_page(title)))];
+        let id = self.groups.iter().flat_map(|g| &g.tabs).find_map(|t| if let Body::Web(w) = &t.body && w.kind == WebKind::Site && t.title == title { Some(w.id) } else { None });
+        if let Some(id) = id {
+            m.push(one("Reload".into(), Box::new(move |_| web::reload(id))));
+            m.push(one("Back to Its First Page".into(), Box::new(move |app| {
+                web::go(id, &app.page_url(title));
+                app.open_page(title);
+            })));
+        }
+        m.push(one("Open in Your Browser".into(), Box::new(move |app| crate::win::open_external(&app.page_url(title)))));
+        m
+    }
+
     /// Shows a page in a tab of its own, or the tab that has it.
     pub fn open_site(&mut self, title: &str, url: &str) {
+        self.open_tab_of(title, web::Page::Site(url.into()));
+    }
+
+    fn open_tab_of(&mut self, title: &str, page: web::Page) {
         let found = self.groups.iter().enumerate().find_map(|(g, x)| Some((g, x.tabs.iter().position(|t| t.title == title && matches!(&t.body, Body::Web(w) if w.kind == WebKind::Site))?)));
         if let Some((g, t)) = found {
             (self.group, self.groups[g].active) = (g, t);
             return self.shown();
         }
         let id = self.new_id();
-        web::open(id, self.hwnd, &self.data, web::Page::Site(url.into()), rect(0, 0, 10, 10));
+        web::open(id, self.hwnd, &self.data, page, rect(0, 0, 10, 10));
         self.add_tab(Tab { body: Body::Web(WebTab { id, kind: WebKind::Site, dirty: false, xml: None, disk_time: None, versions: None }), path: None, title: title.into(), preview: false });
     }
 

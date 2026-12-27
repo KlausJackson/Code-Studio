@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -33,6 +34,7 @@ pub struct Project {
     pub remote: Option<String>,
     /// `owner/name` on GitHub, in small letters.
     pub github: Option<String>,
+    pub git: bool,
 }
 
 #[derive(Default)]
@@ -68,6 +70,29 @@ pub fn repos(d: &Path, depth: u8, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Whether a folder without Git has what the main folder of a project has.
+fn looks_like_project(d: &Path) -> bool {
+    [".gitignore", "README.md", "Cargo.toml", "package.json", "pyproject.toml", "requirements.txt", "main.py", "CMakeLists.txt", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "pubspec.yaml"].iter().any(|f| d.join(f).is_file())
+}
+
+/// The projects in a folder the user chose: repositories, and folders right in it that have no Git yet.
+/// One without any of them is a project itself.
+fn chosen(d: &Path, out: &mut Vec<PathBuf>) {
+    let before = out.len();
+    repos(d, 3, out);
+    if !d.join(".git").exists() && !looks_like_project(d) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) && !e.file_name().to_string_lossy().starts_with('.') && looks_like_project(&p) && !out[before..].iter().any(|r| r.starts_with(&p)) {
+                out.push(p);
+            }
+        }
+    }
+    if out.len() == before && d.is_dir() {
+        out.push(d.into());
+    }
+}
+
 /// The address of `origin`, or else of the first remote, in the text of a repository's `config`.
 fn remote(config: &str) -> Option<String> {
     let (mut section, mut first) = (None, None);
@@ -87,7 +112,7 @@ fn remote(config: &str) -> Option<String> {
 }
 
 /// `owner/name` of an address on GitHub.
-fn on_github(url: &str) -> Option<String> {
+pub fn on_github(url: &str) -> Option<String> {
     let rest = url.split_once("github.com").filter(|(before, _)| before.is_empty() || before.ends_with(['/', '@'])).map(|r| r.1)?;
     let rest = rest.strip_prefix([':', '/'])?.trim_end_matches('/');
     let name = rest.strip_suffix(".git").unwrap_or(rest).to_lowercase();
@@ -112,7 +137,7 @@ fn read(path: PathBuf) -> Project {
     let head = head.trim();
     let branch = head.strip_prefix("ref: refs/heads/").map_or_else(|| head.chars().take(7).collect(), Into::into);
     let remote = remote(&text(config));
-    Project { github: remote.as_deref().and_then(on_github), remote, branch, path }
+    Project { github: remote.as_deref().and_then(on_github), git: git.exists(), remote, branch, path }
 }
 
 impl Projects {
@@ -147,6 +172,7 @@ impl App {
         self.manager.private = v["private"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect();
         self.manager.asked = v["asked"].as_u64().unwrap_or(0);
         let mut near: Vec<PathBuf> = self.manager.pinned.clone();
+        let pinned = near.len();
         near.extend(self.folders.iter().chain(&self.recent).cloned());
         let home = std::env::var("USERPROFILE").unwrap_or_default();
         let set = |k: &str| self.settings.trusted(k).as_array().map(|a| a.iter().filter_map(|b| b.as_str()).map(|b| PathBuf::from(b.replace("$home", &home))).collect::<Vec<_>>());
@@ -159,8 +185,8 @@ impl App {
                 // Without a folder to look in: beside the projects that were open before.
                 let beside = near.iter().filter(|p| p.join(".git").exists()).filter_map(|p| p.parent()).filter(|p| p.parent().is_some()).map(Into::into);
                 let base: HashSet<PathBuf> = if base.is_empty() { beside.collect() } else { base.into_iter().collect() };
-                near.into_iter().filter(|p| p.join(".git").exists()).for_each(|p| found.push(p));
-                base.iter().for_each(|b| repos(b, 3, &mut found));
+                found.extend(near.into_iter().enumerate().filter(|(i, p)| p.join(".git").exists() || *i < pinned && p.is_dir()).map(|(_, p)| p));
+                base.iter().for_each(|b| chosen(b, &mut found));
                 let mut seen = HashSet::new();
                 found.retain(|p| seen.insert(path_key(p)));
                 found.into_iter().map(read).collect::<Vec<_>>()
@@ -216,7 +242,7 @@ impl App {
         );
     }
 
-    fn save_projects(&mut self) {
+    pub fn save_projects(&mut self) {
         let show = |l: &[PathBuf]| l.iter().map(|p| bg::show(p)).collect::<Vec<_>>();
         let m = &self.manager;
         let v = json!({"pinned": show(&m.pinned), "hidden": show(&m.hidden), "private": m.private, "asked": m.asked});
@@ -246,6 +272,23 @@ impl App {
         self.redraw();
     }
 
+    /// Those without a copy elsewhere, which can go to GitHub.
+    pub fn local_projects(&self) -> Vec<PathBuf> {
+        let m = &self.manager;
+        m.list.iter().filter(|p| m.is(p, Tag::Local) && !has(&m.hidden, &p.path)).map(|p| p.path.clone()).collect()
+    }
+
+    /// What the button for GitHub does with a project: its icon, its words and the action.
+    fn github_action(&self, p: &Project) -> Option<(u32, &'static str, Run)> {
+        if p.remote.is_none() {
+            let d = p.path.clone();
+            return Some((0xeac3, "Put on GitHub…", Rc::new(move |app| app.put_on_github(d.clone()))));
+        }
+        let g = p.github.clone()?;
+        let private = *self.manager.private.get(&g)?;
+        Some((if private { 0xeb01 } else { 0xea75 }, if private { "Make Public on GitHub…" } else { "Make Private on GitHub…" }, Rc::new(move |app| app.flip_visibility(g.clone()))))
+    }
+
     fn project_menu(&mut self, p: Project) {
         let item = |label: &str, f: Box<dyn Fn(&mut App)>| MenuItem { label: label.into(), key: String::new(), run: Some(f.into()) };
         let line = || MenuItem { label: String::new(), key: String::new(), run: None };
@@ -262,6 +305,9 @@ impl App {
             item("Reveal in File Explorer", Box::new(move |_| win::reveal(&e))),
             item("Copy Path", Box::new(move |app| app.set_clipboard(&bg::show(&f), false))),
         ];
+        if let Some((_, label, run)) = self.github_action(&p) {
+            m.extend([line(), MenuItem { label: label.into(), key: String::new(), run: Some(run) }]);
+        }
         if let Some(g) = p.github {
             m.push(item("Open on GitHub", Box::new(move |_| win::open_external(&format!("https://github.com/{g}")))));
         }
@@ -281,16 +327,22 @@ impl App {
         self.popup(m);
     }
 
-    /// Lets the user choose one more folder that holds projects.
+    /// Lets the user choose one more project, or a folder that holds projects.
     pub fn add_project_folder(&mut self) {
-        let Some(d) = win::folder_dialog(self.hwnd, "Folder that holds projects") else { return };
+        let Some(d) = win::folder_dialog(self.hwnd, "A project, or a folder that holds projects") else { return };
         let set = |k: &str| self.settings.trusted(k).as_array().cloned();
         let mut all = set("codeStudio.projectFolders").or_else(|| set("projectManager.git.baseFolders")).unwrap_or_default();
-        let d = Value::from(bg::show(&d));
-        if !all.contains(&d) {
-            all.push(d);
+        if !all.iter().filter_map(|v| v.as_str()).any(|v| crate::lsp::same_path(Path::new(v), &d)) {
+            all.push(bg::show(&d).into());
+            self.setting("codeStudio.projectFolders", all.into());
         }
-        self.setting("codeStudio.projectFolders", all.into());
+        // Nothing may keep it from being seen.
+        if has(&self.manager.hidden, &d) {
+            self.manager.hidden.retain(|x| !crate::lsp::same_path(x, &d));
+            self.save_projects();
+        }
+        self.manager.tag = Tag::All;
+        self.inputs.remove(&Field::Projects);
         self.load_projects();
     }
 
@@ -372,7 +424,7 @@ impl App {
                 (Some(true), _) => (0xea75, "private"),
                 (Some(false), _) => (0xeb01, "public"),
                 (None, Some(_)) => (0xea62, ""),
-                (None, None) => (0xea83, "local"),
+                (None, None) => (0xea83, if p.git { "local" } else { "local · no Git" }),
             };
             g.icon(Family::Icons, self.cfg.ui * 1.15, rect(b.x + self.px(12.0), b.y, self.px(22.0), row), icon, self.color("icon.foreground"));
             let mut end = b.right() - self.px(14.0);
@@ -380,6 +432,11 @@ impl App {
                 let c = rect(end - self.px(24.0), b.y + self.px(3.0), self.px(24.0), self.px(24.0));
                 let a = p.path.clone();
                 self.button(g, c.and(&r), if pinned { 0xeba0 } else { 0xeb2b }, if pinned { "Unpin" } else { "Pin to the top" }, fore, move |app| app.pin_project(&a));
+                end = c.x - self.px(6.0);
+            }
+            if hot && let Some((icon, label, run)) = self.github_action(&p) {
+                let c = rect(end - self.px(24.0), b.y + self.px(3.0), self.px(24.0), self.px(24.0));
+                self.button(g, c.and(&r), icon, label, fore, move |app| run(app));
                 end = c.x - self.px(6.0);
             }
             let x = b.x + self.px(42.0);
@@ -421,8 +478,19 @@ mod tests {
         let mut l = vec![];
         repos(&d, 3, &mut l);
         assert_eq!(l, [d.join("a").join("b")]);
+        // A chosen folder: what is in it, or itself when it has no repository.
+        std::fs::create_dir_all(d.join("plain/src")).unwrap();
+        let mut c = vec![];
+        ["a", "plain", "gone"].iter().for_each(|n| chosen(&d.join(n), &mut c));
+        assert_eq!(c, [d.join("a").join("b"), d.join("plain")]);
+        assert_eq!([read(c.remove(0)).git, read(c.remove(0)).git], [true, false]);
         let p = read(l.remove(0));
         assert_eq!((p.branch.as_str(), p.github.as_deref()), ("feature/x", Some("o/n")));
+        // Folders beside repositories: only those that look like a project.
+        std::fs::write(d.join("plain/README.md"), "x").unwrap();
+        c.clear();
+        chosen(&d, &mut c);
+        assert_eq!(c, [d.join("a").join("b"), d.join("plain")]);
         std::fs::remove_dir_all(d).unwrap();
     }
 }

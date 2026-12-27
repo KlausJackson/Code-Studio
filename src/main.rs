@@ -27,6 +27,7 @@ mod media;
 mod pio;
 mod project;
 mod projects;
+mod publish;
 mod search;
 mod settings;
 mod side;

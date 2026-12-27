@@ -2207,12 +2207,16 @@ impl App {
     }
 
     /// Whether a Git command is at work, which is then said.
-    fn git_is_locked(&mut self) -> bool {
+    pub fn git_is_locked(&mut self) -> bool {
         if self.git_locked {
             let what = self.git_task.clone().unwrap_or("Git".into());
             self.note(&format!("{what} is still running"));
         }
         self.git_locked
+    }
+
+    pub fn nothing_to_commit(&self) -> bool {
+        self.repos.get(self.repo).is_none_or(|r| r.staged.is_empty() && r.changes.is_empty() && r.conflicts.is_empty() && !r.merging)
     }
 
     pub fn commit(&mut self) {
@@ -2224,12 +2228,12 @@ impl App {
         if !r.conflicts.is_empty() {
             return self.note("Resolve and stage the merge conflicts first");
         }
+        if r.staged.is_empty() && r.changes.is_empty() && !r.merging {
+            return self.note("There is nothing to commit");
+        }
         if text.trim().is_empty() && !r.merging {
             self.focus = Focus::Field(Field::Commit);
             return self.note("Write a message for the commit first");
-        }
-        if r.staged.is_empty() && r.changes.is_empty() && !r.merging {
-            return self.note("There is nothing to commit");
         }
         let all = r.staged.is_empty() && !r.merging;
         if all && !self.settings.bool("git.enableSmartCommit", false) && win::ask(self.hwnd, "Nothing is staged. Commit all changes?", "", false) != Some(true) {
@@ -2297,14 +2301,22 @@ impl App {
         let remotes = git::git(&root, &["remote"]).unwrap_or_default();
         match remotes.lines().find(|r| *r == "origin").or(remotes.lines().next()) {
             Some(r) => self.git("Publish", &["push", "-u", r, "HEAD"]),
-            None => self.ask_text("Address of the remote repository", "", |app, url| {
+            None if bg::which("gh").is_some() => {
+                let items = vec![Item::new("New Private Repository on GitHub", "only you see it", 0xea75).data("private"), Item::new("New Public Repository on GitHub", "everybody sees it", 0xeb01).data("public"), Item::new("An Address…", "of an empty repository somewhere else", 0xea62)];
+                self.pick("Where this project goes", items, move |app, i| if i.data.is_empty() { app.publish_to_address() } else { app.look_before_github(vec![root.clone()], i.data == "private") });
+            }
+            None => self.publish_to_address(),
+        }
+    }
+
+    fn publish_to_address(&mut self) {
+        self.ask_text("Address of the remote repository", "", |app, url| {
                 let Some(root) = app.repos.get(app.repo).map(|r| r.root.clone()) else { return };
                 match git::git(&root, &["remote", "add", "origin", "--", url.trim()]) {
                     Ok(_) => app.git("Publish", &["push", "-u", "origin", "HEAD"]),
                     Err(e) => app.note(&e),
                 }
-            }),
-        }
+            });
     }
 
     pub fn discard(&mut self, list: Vec<git::Change>) {
@@ -2853,6 +2865,10 @@ impl App {
     }
 
     pub fn web_focused(&mut self, id: u32) {
+        // A page that was only now ready for the keyboard must not take it from the list opened meanwhile.
+        if self.palette.is_some() && !win::mouse_is_down() {
+            return win::take_keyboard(self.hwnd);
+        }
         let at = self.groups.iter().position(|g| matches!(g.tabs.get(g.active), Some(Tab { body: Body::Web(w), .. }) if w.id == id));
         if let Some(g) = at {
             self.group = g;
