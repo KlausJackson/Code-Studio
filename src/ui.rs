@@ -72,6 +72,11 @@ pub const MENUS: &[(&str, &[&str])] = &[
             "-",
             "workbench.action.splitEditor",
             "markdown.showPreviewToSide",
+            "codeStudio.openReadme",
+            "-",
+            "workbench.action.zoomIn",
+            "workbench.action.zoomOut",
+            "workbench.action.zoomReset",
             "-",
             "editor.action.toggleWordWrap",
             "editor.action.toggleMinimap",
@@ -591,6 +596,9 @@ impl App {
             }
         }
         for (id, r, show, sleep) in all {
+            if show && self.webs().any(|w| w.id == id && w.wait) {
+                bg::post(move |app| app.start_web(id));
+            }
             if self.web_at.get(&id) != Some(&(r, show, sleep)) {
                 self.web_at.insert(id, (r, show, sleep));
                 web::place(id, r, show, sleep);
@@ -817,6 +825,12 @@ impl App {
         if let Some(t) = self.git_task.clone() {
             item(self, g, false, 0xeb19, &format!("{t}…"), "", Rc::new(|_| ()));
         }
+        if let Some(p) = &self.packing {
+            use std::sync::atomic::Ordering::Relaxed;
+            let part = (p.done.load(Relaxed) * 100 / p.all.load(Relaxed).max(1)).min(100);
+            let stop = p.stop.clone();
+            item(self, g, false, 0xeb19, &format!("Compressing {}: {part}%", p.name), "Stop", Rc::new(move |_| stop.store(true, Relaxed)));
+        }
         let (e, w) = self.problem_counts();
         item(self, g, false, 0xea87, &e.to_string(), "Problems", cmd("workbench.actions.view.problems"));
         item(self, g, false, 0xea6c, &w.to_string(), "Problems", cmd("workbench.actions.view.problems"));
@@ -832,6 +846,13 @@ impl App {
         }
         if let Some(c) = self.chord.clone() {
             item(self, g, false, 0, &format!("{} was pressed, waiting for the next key", keys::pretty(&c)), "", Rc::new(|_| ()));
+        }
+        let size = format!("Zoom: {:.0}%", self.zoom * 100.0);
+        item(self, g, true, 0, &size, "Size of the whole window. Click for 100%, Ctrl+= and Ctrl+- change it", cmd("workbench.action.zoomReset"));
+        if let Some(Tab { body: Body::Web(w), .. }) = self.tab() {
+            let id = w.id;
+            let size = format!("Page: {:.0}%", self.web_zoom.get(&id).copied().unwrap_or(1.0) * 100.0);
+            item(self, g, true, 0, &size, "Size of this page. Click for 100%, Ctrl and the mouse wheel change it", Rc::new(move |_| web::zoom(id, 1.0)));
         }
         if matches!(self.tab(), Some(Tab { body: Body::Web(w), .. }) if w.kind == WebKind::Diagram) {
             let (ui, dark) = self.drawio_look();
@@ -912,6 +933,10 @@ impl App {
             Some(Tab { body: Body::Text(_), path: Some(p), .. }) if is_diagram(&file_name(p)) => Some(false),
             _ => None,
         };
+        let (page, office) = match g0.tabs.get(g0.active) {
+            Some(Tab { body: Body::Web(w), path: Some(p), .. }) => (matches!(w.kind, WebKind::Preview(_)), Some(p.clone()).filter(|_| w.kind == WebKind::Office)),
+            _ => (false, None),
+        };
         let bw = self.px(32.0);
         let mut act = |app: &mut App, icon, tip: &str, id: &'static str| {
             let b = r.cut_right(bw);
@@ -922,6 +947,9 @@ impl App {
         };
         if let Some((_, true)) = self.versions(gi) {
             act(self, if diff { 0xeaea } else { 0xeac4 }, if diff { "Compare as picture" } else { "Compare as text" }, "codeStudio.compareAsText");
+        }
+        if page {
+            act(self, 0xea94, "Open the text of this page", "markdown.showPreviewToSide");
         }
         if let Some(on) = as_text {
             act(self, if on { 0xeac4 } else { 0xeaea }, if on { "Show this diagram as text" } else { "Show this text as a diagram" }, "codeStudio.reopenDiagram");
@@ -946,6 +974,10 @@ impl App {
                     app.open(&p);
                 }
             });
+        }
+        if let Some(p) = office {
+            let b = r.cut_right(bw);
+            self.button(g, b, 0xeb14, "Open in its own program", fore, move |_| win::open_external(&bg::show(&p)));
         }
         self.areas.push((r, Area::Tabs(gi)));
         let old = g.push_clip(r);
@@ -1326,6 +1358,7 @@ impl App {
             self.menu_was = m.bar;
             let bar = y < self.px(36.0) && self.bar_x.iter().any(|b| x >= b.0 && x < b.1);
             if !bar && !self.menu_rect.has(x, y) {
+                self.back_to_page();
                 return;
             }
         } else if self.palette.is_some() && !self.over.iter().any(|o| o.has(x, y)) {

@@ -54,6 +54,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("codeStudio.view.media", "View: Pictures and Videos", "", ""),
     ("codeStudio.toIco", "Media: Convert Picture to ICO", "", ""),
     ("codeStudio.toGif", "Media: Make a GIF from a Video…", "", ""),
+    ("codeStudio.openReadme", "View: README of This Project", "", ""),
     ("codeStudio.openGithub", "View: Your GitHub Page", "", ""),
     ("codeStudio.openPortfolio", "View: Your Portfolio", "", ""),
     ("codeStudio.openLlama", "View: llama-ui", "", ""),

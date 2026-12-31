@@ -86,9 +86,19 @@ impl App {
                     });
                 }
             }
-            Body::Web(_) => {
+            Body::Web(w) => {
+                let text = if !w.why.is_empty() {
+                    w.why.clone()
+                } else if crate::web::ready(w.id) {
+                    String::new()
+                } else {
+                    "Loading…".to_string()
+                };
                 let c = self.color("descriptionForeground");
-                self.ui(g, rect(r.x + self.px(20.0), r.y + self.px(12.0), r.w, self.px(30.0)), "Loading…", c);
+                let w = r.w - self.px(40.0);
+                for (i, t) in crate::ui::wrap(g, crate::gfx::Family::Ui, self.cfg.ui, &text, w).iter().enumerate() {
+                    self.ui(g, rect(r.x + self.px(20.0), r.y + self.px(12.0) + i as i32 * self.px(24.0), w, self.px(30.0)), t, c);
+                }
             }
             Body::Welcome => self.welcome(g, r),
         }

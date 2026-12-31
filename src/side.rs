@@ -94,6 +94,7 @@ impl App {
         };
         match s {
             Side::Files if !self.folders.is_empty() => {
+                self.button(g, head.cut_right(bw), 0xeaa4, "README of this project", icon, |app| app.run("codeStudio.openReadme"));
                 self.button(g, head.cut_right(bw), 0xeac5, "Collapse all", icon, |app| {
                     app.files.open.clear();
                     app.files.open.extend(app.folders.iter().cloned());
@@ -166,8 +167,8 @@ impl App {
             }
             Side::Search => self.search_view(g, r),
             Side::Git => self.git_view(g, r),
-            Side::Pio => self.pio_view(g, r),
-            Side::Agents => self.agents_view(g, r),
+            Side::Pio => self.tall(g, r, Area::Pio, Self::pio_view),
+            Side::Agents => self.tall(g, r, Area::Agents, Self::agents_view),
             Side::Extensions => self.extensions_view(g, r),
             Side::Projects => self.projects_view(g, r),
             Side::Media => self.media_view(g, r),
@@ -386,7 +387,7 @@ impl App {
             self.later(Later::Timeline, 150);
         }
         let row = self.row_h();
-        let list = self.timeline.list.clone();
+        let list = if file.is_some() { self.timeline.list.clone() } else { vec![] };
         if list.is_empty() {
             let t = if file.is_none() { "Open a file to see its earlier versions." } else if self.timeline.busy { "" } else { "No commits and no saved copies yet." };
             self.small(g, rect(r.x + self.px(20.0), r.y, r.w - self.px(28.0), row), t, with_alpha(fore, 170));
@@ -487,6 +488,17 @@ impl App {
                 }));
             }
             m.push(entry("Reveal in File Explorer", "", move |_| win::reveal(&a)));
+            let name = file_name(&p);
+            if p.is_file() && (crate::office::is(&name) || crate::office::is_foreign(&name) || name.to_lowercase().ends_with(".pdf")) {
+                let p = p.clone();
+                m.push(entry("Open in Its Own Program", "", move |_| win::open_external(&bg::show(&p))));
+            }
+            m.push(line());
+            let (x, y) = (p.clone(), p.clone());
+            m.push(entry("Compress to ZIP", "", move |app| app.compress(&x, false)));
+            if p.is_dir() {
+                m.push(entry("Compress to ZIP without Ignored Files", "", move |app| app.compress(&y, true)));
+            }
             m.push(line());
             m.push(entry("Cut", "Ctrl+X", move |app| app.files.cut = Some((b.clone(), true))));
             m.push(entry("Copy", "Ctrl+C", move |app| app.files.cut = Some((c.clone(), false))));
@@ -1086,11 +1098,25 @@ impl App {
 
     // --- PlatformIO ---
 
+    /// Draws a list that knows its height only at the end, so that it scrolls where there is no room for all of it.
+    fn tall(&mut self, g: &mut Gfx, r: Rect, a: Area, view: fn(&mut Self, &mut Gfx, Rect) -> i32) {
+        let top = self.scroll.get(&a).copied().unwrap_or(0.0).round() as i32;
+        let old = g.push_clip(r);
+        let end = view(self, g, rect(r.x, r.y - top, r.w, r.h.max(1 << 16)));
+        g.set_clip(old);
+        let content = (end - r.y + top) as f32;
+        if self.area(r, a, content) as i32 != top {
+            // The list has become shorter or the window higher.
+            self.redraw();
+        }
+        self.bar(g, r, a, top as f32, content);
+    }
+
     fn list_row(&mut self, g: &mut Gfx, r: &mut Rect, icon: u32, text: &str, detail: &str, f: impl Fn(&mut App) + 'static) {
         let row = self.px(28.0);
         let b = r.cut_top(row);
         let fore = self.color("sideBar.foreground");
-        if self.hit(b, "", f) {
+        if self.hit(b.and(&g.clip()), "", f) {
             g.fill(b, self.color("list.hoverBackground"));
         }
         g.icon(Family::Icons, self.cfg.ui * 1.1, rect(b.x + self.px(14.0), b.y, self.px(20.0), row), icon, self.color("icon.foreground"));
@@ -1103,7 +1129,7 @@ impl App {
         g.text_in(Family::Ui, BOLD, self.cfg.small, rect(b.x + self.px(14.0), b.y + self.px(4.0), b.w - self.px(20.0), b.h - self.px(4.0)), text, self.color("sideBar.foreground"));
     }
 
-    fn pio_view(&mut self, g: &mut Gfx, mut r: Rect) {
+    fn pio_view(&mut self, g: &mut Gfx, mut r: Rect) -> i32 {
         if self.projects.is_empty() {
             let pad = self.px(16.0);
             let mut b = rect(r.x + pad, r.y, r.w - 2 * pad, r.h);
@@ -1113,7 +1139,7 @@ impl App {
             self.push_button(g, b.cut_top(self.px(32.0)), "Open Project Folder…", false, |app| app.run("workbench.action.files.openFolder"));
             b.cut_top(self.px(8.0));
             self.push_button(g, b.cut_top(self.px(32.0)), "PlatformIO Home", false, |app| app.pio_home());
-            return;
+            return b.y;
         }
         self.heading(g, &mut r, "Project");
         for i in 0..self.projects.len().min(12) {
@@ -1155,11 +1181,12 @@ impl App {
                 });
             }
         });
+        r.y
     }
 
     // --- AI agents ---
 
-    fn agents_view(&mut self, g: &mut Gfx, mut r: Rect) {
+    fn agents_view(&mut self, g: &mut Gfx, mut r: Rect) -> i32 {
         let a = self.agents.clone();
         let fore = self.color("sideBar.foreground");
         let pad = self.px(14.0);
@@ -1167,7 +1194,8 @@ impl App {
         let Some(dir) = dir else {
             self.small(g, rect(r.x + pad, r.y, r.w - 2 * pad, self.px(26.0)), "Agents work on the open folder.", with_alpha(fore, 190));
             r.cut_top(self.px(30.0));
-            return self.no_folder(g, r);
+            self.no_folder(g, r);
+            return r.y;
         };
         self.small(g, rect(r.x + pad, r.y, r.w - 2 * pad, self.px(26.0)), &format!("They work on {dir}, in a terminal."), with_alpha(fore, 190));
         r.cut_top(self.px(26.0));
@@ -1208,6 +1236,7 @@ impl App {
         if a.llama == Some(true) {
             self.list_row(g, &mut r, 0xead7, "Stop the llama Server", "frees memory", |app| app.stop_llama(|_| ()));
         }
+        r.y
     }
 
     // --- extensions ---

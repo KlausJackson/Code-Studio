@@ -158,7 +158,7 @@ impl App {
     // --- pages of local programs ---
 
     /// The address of one of the user's own pages on the internet, by the title of its tab.
-    fn page_url(&self, title: &str) -> String {
+    pub fn page_url(&self, title: &str) -> String {
         let (key, usual) = if title == "GitHub" { ("codeStudio.githubUrl", "https://github.com/klausjackson") } else { ("codeStudio.portfolioUrl", "https://klausjackson.github.io/portfolio/") };
         self.settings.trusted(key).as_str().filter(|u| u.starts_with("https://") || u.starts_with("http://")).unwrap_or(usual).into()
     }
@@ -197,7 +197,7 @@ impl App {
         }
         let id = self.new_id();
         web::open(id, self.hwnd, &self.data, page, rect(0, 0, 10, 10));
-        self.add_tab(Tab { body: Body::Web(WebTab { id, kind: WebKind::Site, dirty: false, xml: None, disk_time: None, versions: None }), path: None, title: title.into(), preview: false });
+        self.add_tab(Tab { body: Body::Web(WebTab::new(id, WebKind::Site)), path: None, title: title.into(), preview: false });
     }
 
     /// Opens a page as soon as its server answers.

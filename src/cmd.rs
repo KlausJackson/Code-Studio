@@ -123,6 +123,14 @@ impl App {
                 self.focus_field(Field::Projects);
                 self.load_projects();
             }
+            "codeStudio.openReadme" => {
+                // The project of the active file, if several are open.
+                let of = self.path().filter(|p| self.folders.iter().any(|f| p.starts_with(f))).map(|p| self.root_for(&p)).or(self.folders.first().cloned());
+                match of {
+                    Some(d) => self.open_readme(&d),
+                    None => self.note("Open a folder first"),
+                }
+            }
             "codeStudio.openGithub" => self.open_page("GitHub"),
             "codeStudio.openPortfolio" => self.open_page("Portfolio"),
             "codeStudio.view.media" => {
@@ -1978,6 +1986,13 @@ impl App {
         }
     }
 
+    /// A page that lent its keyboard to a menu gets it back.
+    pub fn back_to_page(&self) {
+        if let (Focus::Web, Some(Tab { body: Body::Web(w), .. })) = (self.focus, self.tab()) {
+            crate::web::focus(w.id);
+        }
+    }
+
     pub fn menu_key(&mut self, vk: u16) {
         let Some(m) = &mut self.menu else { return };
         let n = m.items.len();
@@ -2004,7 +2019,10 @@ impl App {
                     r(self);
                 }
             }
-            0x1b | 0x12 => self.menu = None,
+            0x1b | 0x12 => {
+                self.menu = None;
+                self.back_to_page();
+            }
             _ => {}
         }
         self.redraw();

@@ -278,22 +278,22 @@ impl App {
         m.list.iter().filter(|p| m.is(p, Tag::Local) && !has(&m.hidden, &p.path)).map(|p| p.path.clone()).collect()
     }
 
-    /// What the button for GitHub does with a project: its icon, its words and the action.
-    fn github_action(&self, p: &Project) -> Option<(u32, &'static str, Run)> {
+    /// What can be done with a project on GitHub: the words and the action.
+    fn github_action(&self, p: &Project) -> Option<(&'static str, Run)> {
         if p.remote.is_none() {
             let d = p.path.clone();
-            return Some((0xeac3, "Put on GitHub…", Rc::new(move |app| app.put_on_github(d.clone()))));
+            return Some(("Put on GitHub…", Rc::new(move |app| app.put_on_github(d.clone()))));
         }
         let g = p.github.clone()?;
         let private = *self.manager.private.get(&g)?;
-        Some((if private { 0xeb01 } else { 0xea75 }, if private { "Make Public on GitHub…" } else { "Make Private on GitHub…" }, Rc::new(move |app| app.flip_visibility(g.clone()))))
+        Some((if private { "Make Public on GitHub…" } else { "Make Private on GitHub…" }, Rc::new(move |app| app.flip_visibility(g.clone()))))
     }
 
     fn project_menu(&mut self, p: Project) {
         let item = |label: &str, f: Box<dyn Fn(&mut App)>| MenuItem { label: label.into(), key: String::new(), run: Some(f.into()) };
         let line = || MenuItem { label: String::new(), key: String::new(), run: None };
         let at = || p.path.clone();
-        let (a, b, c, d, e, f, h) = (at(), at(), at(), at(), at(), at(), at());
+        let (a, b, c, d, e, f, h, r) = (at(), at(), at(), at(), at(), at(), at(), at());
         let pinned = has(&self.manager.pinned, &p.path);
         let mut m = vec![
             item("Open in This Window", Box::new(move |app| app.open_folder(vec![a.clone()], None))),
@@ -301,11 +301,12 @@ impl App {
             line(),
             item(if pinned { "Unpin" } else { "Pin to the Top" }, Box::new(move |app| app.pin_project(&c))),
             line(),
+            item("Read Its README", Box::new(move |app| app.open_readme(&r))),
             item("Open in Terminal", Box::new(move |app| app.new_terminal(Some(d.clone())))),
             item("Reveal in File Explorer", Box::new(move |_| win::reveal(&e))),
             item("Copy Path", Box::new(move |app| app.set_clipboard(&bg::show(&f), false))),
         ];
-        if let Some((_, label, run)) = self.github_action(&p) {
+        if let Some((label, run)) = self.github_action(&p) {
             m.extend([line(), MenuItem { label: label.into(), key: String::new(), run: Some(run) }]);
         }
         if let Some(g) = p.github {
@@ -434,9 +435,17 @@ impl App {
                 self.button(g, c.and(&r), if pinned { 0xeba0 } else { 0xeb2b }, if pinned { "Unpin" } else { "Pin to the top" }, fore, move |app| app.pin_project(&a));
                 end = c.x - self.px(6.0);
             }
-            if hot && let Some((icon, label, run)) = self.github_action(&p) {
+            if hot {
                 let c = rect(end - self.px(24.0), b.y + self.px(3.0), self.px(24.0), self.px(24.0));
-                self.button(g, c.and(&r), icon, label, fore, move |app| run(app));
+                let d = p.path.clone();
+                self.button(g, c.and(&r), 0xeaa4, "Read its README", fore, move |app| app.open_readme(&d));
+                end = c.x - self.px(6.0);
+            }
+            // Public or private is only in the menu, where nobody presses it by accident.
+            if hot && p.remote.is_none() {
+                let c = rect(end - self.px(24.0), b.y + self.px(3.0), self.px(24.0), self.px(24.0));
+                let d = p.path.clone();
+                self.button(g, c.and(&r), 0xeac3, "Put on GitHub…", fore, move |app| app.put_on_github(d.clone()));
                 end = c.x - self.px(6.0);
             }
             let x = b.x + self.px(42.0);

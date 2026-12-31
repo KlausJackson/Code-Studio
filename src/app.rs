@@ -254,6 +254,23 @@ pub struct WebTab {
     pub disk_time: Option<SystemTime>,
     /// What a tab that compares pictures shows.
     pub versions: Option<Rc<Versions>>,
+    /// The page is made when somebody looks at it for the first time.
+    pub wait: bool,
+    /// Why there is no page.
+    pub why: String,
+}
+
+impl WebTab {
+    pub fn new(id: u32, kind: WebKind) -> WebTab {
+        WebTab { id, kind, dirty: false, xml: None, disk_time: None, versions: None, wait: false, why: String::new() }
+    }
+}
+
+/// How large the window's content is at each step of `codeStudio.zoomLevel`, in percent.
+const ZOOMS: [u32; 16] = [55, 60, 70, 75, 80, 90, 100, 110, 120, 130, 145, 160, 175, 200, 220, 240];
+
+fn time_of(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
 /// Two versions of a file that can be seen as a picture. None: the file was not there.
@@ -271,8 +288,11 @@ pub struct Versions {
 pub enum WebKind {
     Diagram,
     Compare,
+    /// Of a text, which may have a tab of its own too.
     Preview(u32),
     File,
+    /// A Word or Excel file.
+    Office,
     /// A program with a web page of its own.
     Site,
 }
@@ -397,6 +417,7 @@ pub enum Later {
     Tree,
     Timeline,
     Extensions,
+    Packing,
 }
 
 /// An earlier version of a file.
@@ -546,6 +567,11 @@ pub struct App {
     pub icon_rects: Vec<(Rect, usize)>,
     pub boxes: HashMap<Field, crate::ui::TextBox>,
     pub web_at: HashMap<u32, (Rect, bool, bool)>,
+    /// How large the pages show themselves; those not here, as they are.
+    pub web_zoom: HashMap<u32, f32>,
+    pub packing: Option<crate::pack::Packing>,
+    /// The tabs each project had when it was open last.
+    pub layouts: Vec<(String, Value)>,
     /// The word or line a drag started with.
     pub grip: (usize, usize),
     pub conflicts: ((u32, i32), Vec<git::Conflict>),
@@ -720,6 +746,9 @@ impl App {
             icon_rects: vec![],
             boxes: HashMap::new(),
             web_at: HashMap::new(),
+            web_zoom: HashMap::new(),
+            packing: None,
+            layouts: vec![],
             grip: (0, 0),
             conflicts: ((0, -1), vec![]),
             sections: ((0, -1), vec![]),
@@ -760,7 +789,7 @@ impl App {
 
     pub fn apply_settings(&mut self) {
         let s = &self.settings;
-        self.zoom = 1.1f32.powf(s.num("codeStudio.zoomLevel", 0.0));
+        self.zoom = ZOOMS[(s.num("codeStudio.zoomLevel", 0.0).round() as i32 + 6).clamp(0, 15) as usize] as f32 / 100.0;
         let k = self.scale * self.zoom;
         let font = s.num("editor.fontSize", 16.0).clamp(6.0, 60.0) * k;
         let line = s.num("editor.lineHeight", 0.0);
@@ -886,6 +915,12 @@ impl App {
                 Later::Session => self.save_session(),
                 Later::Timeline => self.load_timeline(),
                 Later::Extensions => self.extensions_changed(),
+                Later::Packing => {
+                    if self.packing.is_some() {
+                        self.later(Later::Packing, 300);
+                        self.redraw();
+                    }
+                }
                 Later::Tree => {
                     self.refresh_tree();
                     self.names = None;
@@ -1039,9 +1074,14 @@ impl App {
             return Some(Body::Picture { pic: None, size: (0, 0), shown: (0, 0) });
         }
         if name.to_lowercase().ends_with(".pdf") {
-            let id = self.new_id();
-            web::open(id, self.hwnd, &self.data, web::Page::Url(lsp::to_uri(path)), rect(0, 0, 10, 10));
-            return Some(Body::Web(WebTab { id, kind: WebKind::File, dirty: false, xml: None, disk_time: None, versions: None }));
+            return Some(Body::Web(WebTab { wait: true, ..WebTab::new(self.new_id(), WebKind::File) }));
+        }
+        if crate::office::is(&name) {
+            return Some(Body::Web(WebTab { wait: true, ..WebTab::new(self.new_id(), WebKind::Office) }));
+        }
+        if crate::office::is_foreign(&name) {
+            self.note(&format!("{name} can only be shown by its own program: right click it, then Open in Its Own Program"));
+            return None;
         }
         match std::fs::metadata(path) {
             Ok(m) if m.is_dir() => return None,
@@ -1067,6 +1107,13 @@ impl App {
             self.note(&format!("{name} is not a text file"));
             return None;
         }
+        // A preview may have the text already, or another tab.
+        if let Some(id) = self.doc_of(path) {
+            if !self.has_text(id) {
+                self.setup_doc(id);
+            }
+            return Some(Body::Text(View::new(id)));
+        }
         let id = self.new_id();
         match Doc::load(id, path) {
             Ok(d) => {
@@ -1078,6 +1125,49 @@ impl App {
                 self.note(&format!("{name}: {e}"));
                 None
             }
+        }
+    }
+
+    fn doc_of(&self, path: &Path) -> Option<u32> {
+        self.docs.values().find(|d| d.path.as_ref().is_some_and(|p| lsp::same_path(p, path))).map(|d| d.id)
+    }
+
+    /// Whether a tab shows this text to edit it.
+    fn has_text(&self, id: u32) -> bool {
+        self.groups.iter().flat_map(|g| &g.tabs).any(|t| matches!(&t.body, Body::Text(v) if v.doc == id))
+    }
+
+    /// The text of a file for its preview, without colours and language server.
+    fn quiet_doc(&mut self, path: &Path) -> Option<u32> {
+        if let Some(id) = self.doc_of(path) {
+            return Some(id);
+        }
+        let id = self.new_id();
+        let mut d = Doc::load(id, path).ok()?;
+        d.lang = self.index.language_of(&d.name, &d.line_text(0), self.settings.get("files.associations"));
+        self.docs.insert(id, d);
+        Some(id)
+    }
+
+    /// Lets go of a text when its last tab is gone.
+    fn release_doc(&mut self, id: u32) {
+        if self.has_text(id) {
+            return;
+        }
+        self.server_close(id);
+        let seen = self.webs().any(|w| w.kind == WebKind::Preview(id));
+        let Some(d) = self.docs.get(&id) else { return };
+        let (dirty, path) = (d.dirty(), d.path.clone().filter(|_| seen));
+        if let (Some(p), true) = (&path, dirty) {
+            // The changes were thrown away, so the preview must not keep them.
+            self.docs.remove(&id);
+            if let Ok(mut d) = Doc::load(id, p) {
+                d.lang = self.index.language_of(&d.name, &d.line_text(0), self.settings.get("files.associations"));
+                self.docs.insert(id, d);
+                self.later(Later::Preview(id), 100);
+            }
+        } else if path.is_none() {
+            self.docs.remove(&id);
         }
     }
 
@@ -1185,18 +1275,22 @@ impl App {
         }
         match &tab.body {
             Body::Web(w) => {
-                web::close(w.id);
+                self.close_web(w);
                 self.web_at.remove(&w.id);
-            }
-            Body::Text(v) => {
-                let id = v.doc;
-                let used = self.groups.iter().flat_map(|g| &g.tabs).any(|t| matches!(&t.body, Body::Text(v) if v.doc == id));
-                if !used {
-                    self.server_close(id);
-                    self.docs.remove(&id);
+                self.web_zoom.remove(&w.id);
+                if let WebKind::Preview(doc) = w.kind {
+                    self.release_doc(doc);
                 }
             }
+            Body::Text(v) => self.release_doc(v.doc),
             _ => {}
+        }
+    }
+
+    fn close_web(&self, w: &WebTab) {
+        web::close(w.id);
+        if w.kind == WebKind::Office {
+            let _ = std::fs::remove_dir_all(crate::office::folder(&self.data, w.id));
         }
     }
 
@@ -1328,6 +1422,7 @@ impl App {
             self.later(Later::Tree, 50);
         }
         self.server_saved(id);
+        self.later(Later::Preview(id), 100);
         self.later(Later::Git, 300);
         self.file_saved(&path);
         self.redraw();
@@ -1484,6 +1579,12 @@ impl App {
         for (id, _) in webs {
             self.web_message(id, json!({"t": "hello"}));
         }
+        let changed = |t: &Tab| match (&t.body, &t.path) {
+            (Body::Web(w), Some(p)) if w.kind == WebKind::Office && !w.wait => time_of(p).filter(|t| Some(*t) != w.disk_time).map(|_| (w.id, p.clone())),
+            _ => None,
+        };
+        let changed: Vec<(u32, PathBuf)> = self.groups.iter().flat_map(|g| &g.tabs).filter_map(changed).collect();
+        changed.into_iter().for_each(|(id, p)| self.make_office(id, p));
     }
 
     // --- places ---
@@ -1644,8 +1745,12 @@ impl App {
     // --- folders ---
 
     pub fn open_folder(&mut self, folders: Vec<PathBuf>, workspace: Option<PathBuf>) {
+        let before = (self.layout_key(), self.layout());
         if !self.close_all() {
             return;
+        }
+        if !before.0.is_empty() {
+            self.keep_layout(before.0, before.1);
         }
         self.clients.clear();
         self.server_failed.clear();
@@ -1668,6 +1773,11 @@ impl App {
             None | Some(Side::Projects) => self.side = Some(Side::Files),
             Some(Side::Media) => self.load_media(),
             _ => {}
+        }
+        let key = self.layout_key();
+        if let Some((_, l)) = self.layouts.iter().find(|l| l.0 == key).cloned() {
+            self.open_layout(&l);
+            self.shown();
         }
     }
 
@@ -2388,7 +2498,7 @@ impl App {
             let n = self.groups[g].tabs.len();
             self.groups[g].active = self.groups[g].active.min(n.saturating_sub(1));
         }
-        self.add_tab(Tab { path: v.file.clone(), title: v.title.clone(), preview, body: Body::Web(WebTab { id, kind: WebKind::Compare, dirty: false, xml: None, disk_time: None, versions: Some(v) }) });
+        self.add_tab(Tab { path: v.file.clone(), title: v.title.clone(), preview, body: Body::Web(WebTab { versions: Some(v), ..WebTab::new(id, WebKind::Compare) }) });
     }
 
     fn text_versions(&mut self, v: &Rc<Versions>, preview: bool) {
@@ -2759,7 +2869,7 @@ impl App {
             }
             app.setting(&format!("hediet.vscode-drawio.{key}"), value.into());
             // Unsaved changes are in `xml`, and the page asks for them.
-            let open: Vec<u32> = app.webs().filter(|w| w.kind == WebKind::Diagram).map(|w| w.id).collect();
+            let open: Vec<u32> = app.webs().filter(|w| w.kind == WebKind::Diagram && !w.wait).map(|w| w.id).collect();
             for id in open {
                 web::close(id);
                 app.web_at.remove(&id);
@@ -2770,10 +2880,7 @@ impl App {
     }
 
     fn diagram_tab(&mut self, path: &Path) -> Body {
-        let id = self.new_id();
-        self.open_drawio(id);
-        let disk_time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        Body::Web(WebTab { id, kind: WebKind::Diagram, dirty: false, xml: None, disk_time, versions: None })
+        Body::Web(WebTab { wait: true, disk_time: time_of(path), ..WebTab::new(self.new_id(), WebKind::Diagram) })
     }
 
     pub fn web_message(&mut self, id: u32, m: Value) {
@@ -2878,10 +2985,128 @@ impl App {
         }
     }
 
-    pub fn open_link(&mut self, url: &str) {
-        if ["http://", "https://", "mailto:"].iter().any(|s| url.starts_with(s)) {
-            win::open_external(url);
+    /// A link in the page of a tab was pressed.
+    pub fn open_link(&mut self, web: u32, url: &str) {
+        let Some(to) = web::local_link(url) else {
+            if ["http://", "https://", "mailto:"].iter().any(|s| url.starts_with(s)) {
+                win::open_external(url);
+            }
+            return;
+        };
+        let (file, part) = to.split_once('#').unwrap_or((&to, ""));
+        let file = file.split('?').next().unwrap_or("");
+        if file.is_empty() {
+            return web::scroll_to(web, part);
         }
+        let Some((_, Some(page))) = self.web_tab(web) else { return };
+        // A slash at the start means the project, as on GitHub.
+        let base = match file.strip_prefix('/') {
+            Some(_) => self.root_for(&page),
+            None => page.parent().map(Into::into).unwrap_or_default(),
+        };
+        let p = std::path::absolute(base.join(file.trim_start_matches('/'))).unwrap_or_default();
+        if p.is_dir() {
+            if !self.folders.iter().any(|f| p.starts_with(f)) {
+                return win::reveal(&p);
+            }
+            self.side = Some(Side::Files);
+            self.files.open.insert(p.clone());
+            self.refresh_tree();
+            self.reveal_file(&p);
+        } else if !p.is_file() {
+            self.note(&format!("{file} is not there"));
+        } else if web::is_markdown(&p) {
+            self.open_preview(&p, false);
+        } else {
+            self.open(&p);
+        }
+    }
+
+    /// The page of a file alone, without its text beside it.
+    pub fn open_preview(&mut self, path: &Path, passing: bool) {
+        let Some(doc) = self.quiet_doc(path) else { return self.note(&format!("{} can't be read", file_name(path))) };
+        if !self.show_preview_of(doc) {
+            self.add_preview(doc, path, passing);
+        }
+    }
+
+    fn show_preview_of(&mut self, doc: u32) -> bool {
+        let found = self.groups.iter().enumerate().find_map(|(g, x)| Some((g, x.tabs.iter().position(|t| matches!(&t.body, Body::Web(w) if w.kind == WebKind::Preview(doc)))?)));
+        if let Some((g, t)) = found {
+            (self.group, self.groups[g].active) = (g, t);
+            self.shown();
+        }
+        found.is_some()
+    }
+
+    fn add_preview(&mut self, doc: u32, path: &Path, passing: bool) {
+        let w = WebTab { wait: true, ..WebTab::new(self.new_id(), WebKind::Preview(doc)) };
+        self.add_tab(Tab { body: Body::Web(w), path: Some(path.into()), title: format!("Preview {}", file_name(path)), preview: passing });
+    }
+
+    /// Shows what the README of a project says.
+    pub fn open_readme(&mut self, dir: &Path) {
+        let mut all: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && file_name(p).to_lowercase().starts_with("readme")).collect();
+        all.sort_by_key(|p| (!file_name(p).eq_ignore_ascii_case("readme.md"), !web::is_markdown(p), file_name(p).len(), p.clone()));
+        match all.first() {
+            None => self.note(&format!("{} has no README", file_name(dir))),
+            Some(p) if web::is_markdown(p) => self.open_preview(p, true),
+            Some(p) => self.open_at(p, None, true),
+        }
+    }
+
+    /// Makes the page of a tab that is seen for the first time.
+    pub fn start_web(&mut self, id: u32) {
+        let Some((w, path)) = self.web_tab(id) else { return };
+        if !std::mem::take(&mut w.wait) {
+            return;
+        }
+        let kind = w.kind;
+        let page = match (kind, path) {
+            (WebKind::Diagram, _) => {
+                self.web_at.remove(&id);
+                self.open_drawio(id);
+                return self.redraw();
+            }
+            (WebKind::Office, Some(p)) => return self.make_office(id, p),
+            (WebKind::File, Some(p)) => web::Page::Url(lsp::to_uri(&p)),
+            (WebKind::Preview(d), Some(p)) if self.docs.get(&d).is_some_and(|d| d.lang == "markdown") => web::Page::Html { html: self.markdown(d), folder: p.parent().map_or(self.data.clone(), Into::into) },
+            (WebKind::Preview(_), Some(p)) => web::Page::Url(lsp::to_uri(&p)),
+            (WebKind::Site, _) => {
+                let title = self.groups.iter().flat_map(|g| &g.tabs).find(|t| matches!(&t.body, Body::Web(w) if w.id == id)).map(|t| t.title.clone()).unwrap_or_default();
+                web::Page::Web(self.page_url(&title))
+            }
+            _ => return,
+        };
+        self.web_at.remove(&id);
+        web::open(id, self.hwnd, &self.data, page, rect(0, 0, 10, 10));
+        self.redraw();
+    }
+
+    /// Turns a Word or Excel file into pages, again when it was changed.
+    fn make_office(&mut self, id: u32, path: PathBuf) {
+        let to = crate::office::folder(&self.data, id);
+        let Some((w, _)) = self.web_tab(id) else { return };
+        w.disk_time = time_of(&path);
+        bg::run(
+            move || (crate::office::make(&path, &to), to),
+            move |app, (r, to)| {
+                let Some((w, _)) = app.web_tab(id) else {
+                    let _ = std::fs::remove_dir_all(to);
+                    return;
+                };
+                w.why = r.err().unwrap_or_default();
+                if !w.why.is_empty() {
+                    web::close(id);
+                } else if web::has(id) {
+                    return web::reload(id);
+                } else {
+                    app.web_at.remove(&id);
+                    web::open(id, app.hwnd, &app.data, web::Page::Folder(to), rect(0, 0, 10, 10));
+                }
+                app.redraw();
+            },
+        );
     }
 
     /// A copy button in a preview was pressed.
@@ -2893,27 +3118,28 @@ impl App {
         }
     }
 
-    /// Markdown and HTML beside their source.
+    /// Markdown and HTML beside their source, or the source of the preview in front.
     pub fn preview(&mut self) {
-        let Some((id, lang, path, name)) = self.doc().map(|d| (d.id, d.lang.clone(), d.path.clone(), d.name.clone())) else { return };
-        if let Some((g, t)) = self.groups.iter().enumerate().find_map(|(g, x)| Some((g, x.tabs.iter().position(|t| matches!(&t.body, Body::Web(w) if w.kind == WebKind::Preview(id)))?))) {
-            (self.group, self.groups[g].active) = (g, t);
-            return self.shown();
+        if let Some(Tab { body: Body::Web(WebTab { kind: WebKind::Preview(_), .. }), path: Some(p), .. }) = self.tab() {
+            let p = p.clone();
+            return self.open(&p);
         }
-        let page = match (lang.as_str(), &path) {
-            ("markdown", _) => web::Page::Html { html: self.markdown(id), folder: path.as_ref().and_then(|p| p.parent()).map_or(self.data.clone(), Into::into) },
-            ("html", Some(p)) => web::Page::Url(lsp::to_uri(p)),
+        let Some((id, lang, path, name)) = self.doc().map(|d| (d.id, d.lang.clone(), d.path.clone(), d.name.clone())) else { return self.note("Open a Markdown, HTML, LaTeX or SVG file first") };
+        let path = match (lang.as_str(), path) {
             ("latex", _) => return self.build_latex(),
-            ("xml", Some(p)) if name.to_lowercase().ends_with(".svg") => web::Page::Url(lsp::to_uri(p)),
+            ("markdown" | "html", Some(p)) => p,
+            ("xml", Some(p)) if name.to_lowercase().ends_with(".svg") => p,
+            ("markdown" | "html", None) => return self.note("Save the file first"),
             _ => return self.note("There is a preview for Markdown, HTML, LaTeX and SVG files"),
         };
-        let web_id = self.new_id();
-        web::open(web_id, self.hwnd, &self.data, page, rect(0, 0, 10, 10));
+        if self.show_preview_of(id) {
+            return;
+        }
         if self.groups.len() == 1 {
             self.groups.push(Group { weight: 1.0, ..Default::default() });
         }
         self.group = (self.group + 1) % self.groups.len();
-        self.add_tab(Tab { body: Body::Web(WebTab { id: web_id, kind: WebKind::Preview(id), dirty: false, xml: None, disk_time: None, versions: None }), path, title: format!("Preview {name}"), preview: false });
+        self.add_preview(id, &path, false);
     }
 
     fn markdown(&self, id: u32) -> String {
@@ -2924,8 +3150,11 @@ impl App {
 
     fn refresh_preview(&mut self, doc: u32) {
         let Some((web, _)) = self.webs().find(|w| w.kind == WebKind::Preview(doc)).map(|w| (w.id, ())) else { return };
-        if self.docs.get(&doc).is_some_and(|d| d.lang == "markdown") {
-            web::set_html(web, &self.markdown(doc));
+        match self.docs.get(&doc) {
+            Some(d) if d.lang == "markdown" => web::set_html(web, &self.markdown(doc)),
+            // This page comes from the disk.
+            Some(d) if !d.dirty() => web::reload(web),
+            _ => {}
         }
     }
 
@@ -3279,33 +3508,111 @@ impl App {
 
     // --- session ---
 
-    pub fn save_session(&mut self) {
-        if self.secondary {
-            return;
-        }
+    /// The open tabs, to open them again later.
+    fn layout(&self) -> Value {
+        let one = |t: &Tab| {
+            let path = || t.path.as_ref().map(|p| bg::show(p));
+            Some(match &t.body {
+                Body::Text(v) => json!({"path": path()?, "at": v.main().head, "preview": t.preview}),
+                Body::Picture { .. } => json!({"path": path()?, "preview": t.preview}),
+                Body::Web(w) => match w.kind {
+                    WebKind::Compare => return None,
+                    WebKind::Preview(_) => json!({"path": path()?, "page": true, "preview": t.preview}),
+                    // Pages of local programs need the program first.
+                    WebKind::Site if ["GitHub", "Portfolio"].contains(&t.title.as_str()) => json!({"site": t.title}),
+                    WebKind::Site => return None,
+                    _ => json!({"path": path()?, "preview": t.preview}),
+                },
+                Body::Diff(_) | Body::Welcome => return None,
+            })
+        };
         let groups: Vec<Value> = self
             .groups
             .iter()
             .map(|g| {
-                let tabs: Vec<Value> = g
-                    .tabs
-                    .iter()
-                    .filter(|t| !matches!(t.body, Body::Diff(_) | Body::Welcome) && !matches!(&t.body, Body::Web(w) if matches!(w.kind, WebKind::Preview(_) | WebKind::Compare)))
-                    .filter_map(|t| {
-                        let at = if let Body::Text(v) = &t.body { v.main().head } else { 0 };
-                        Some(json!({"path": bg::show(t.path.as_ref()?), "at": at, "preview": t.preview}))
-                    })
-                    .collect();
-                json!({"tabs": tabs, "active": g.active, "weight": g.weight})
+                let tabs: Vec<(usize, Value)> = g.tabs.iter().enumerate().filter_map(|(i, t)| Some((i, one(t)?))).collect();
+                let active = tabs.iter().filter(|t| t.0 < g.active).count().min(tabs.len().saturating_sub(1));
+                json!({"tabs": tabs.into_iter().map(|t| t.1).collect::<Vec<_>>(), "active": active, "weight": g.weight})
             })
             .collect();
+        json!({"groups": groups, "group": self.group})
+    }
+
+    /// The name under which the tabs of what is open now are kept.
+    fn layout_key(&self) -> String {
+        match &self.workspace {
+            Some(w) => path_key(w),
+            None => self.folders.iter().map(|f| path_key(f)).collect::<Vec<_>>().join("|"),
+        }
+    }
+
+    fn keep_layout(&mut self, key: String, v: Value) {
+        self.layouts.retain(|l| l.0 != key);
+        let any = v["groups"].as_array().is_some_and(|g| g.iter().any(|g| g["tabs"].as_array().is_some_and(|t| !t.is_empty())));
+        if any && !key.is_empty() {
+            self.layouts.insert(0, (key, v));
+            self.layouts.truncate(30);
+        }
+    }
+
+    fn open_layout(&mut self, v: &Value) {
+        for g in v["groups"].as_array().into_iter().flatten() {
+            let tabs = g["tabs"].as_array().cloned().unwrap_or_default();
+            if self.groups.last().is_some_and(|g| !g.tabs.is_empty()) {
+                self.groups.push(Group { weight: 1.0, ..Default::default() });
+            }
+            self.group = self.groups.len() - 1;
+            self.groups[self.group].weight = g["weight"].as_f64().unwrap_or(1.0).clamp(0.05, 10.0) as f32;
+            let (mut active, front) = (0, g["active"].as_u64().unwrap_or(0) as usize);
+            for (i, t) in tabs.iter().enumerate() {
+                let p = PathBuf::from(t["path"].as_str().unwrap_or(""));
+                let body = if let Some(s) = t["site"].as_str().filter(|s| ["GitHub", "Portfolio"].contains(s)) {
+                    let w = WebTab { wait: true, ..WebTab::new(self.new_id(), WebKind::Site) };
+                    Some((Body::Web(w), s.to_string(), None))
+                } else if !p.is_file() {
+                    None
+                } else if t["page"] == true {
+                    self.quiet_doc(&p).map(|d| (Body::Web(WebTab { wait: true, ..WebTab::new(self.new_id(), WebKind::Preview(d)) }), format!("Preview {}", file_name(&p)), Some(p)))
+                } else {
+                    self.body_for(&p).map(|b| (b, file_name(&p), Some(p)))
+                };
+                let Some((body, title, path)) = body else { continue };
+                let g = &mut self.groups[self.group];
+                g.tabs.push(Tab { body, title, path, preview: t["preview"] == true });
+                g.active = g.tabs.len() - 1;
+                if i <= front {
+                    active = g.active;
+                }
+                self.select(Sel::at(t["at"].as_u64().unwrap_or(0) as usize), true);
+            }
+            self.groups[self.group].active = active;
+        }
+        // A group whose files are all gone.
+        if self.groups.len() > 1 {
+            self.groups.retain(|g| !g.tabs.is_empty());
+        }
+        if self.groups.is_empty() {
+            self.groups.push(Group { weight: 1.0, ..Default::default() });
+        }
+        self.group = (v["group"].as_u64().unwrap_or(0) as usize).min(self.groups.len() - 1);
+    }
+
+    pub fn save_session(&mut self) {
+        if self.secondary {
+            return;
+        }
+        let now = self.layout();
+        let key = self.layout_key();
+        self.keep_layout(key, now.clone());
         let side = self.side.map(|s| format!("{s:?}"));
         let v = json!({
             "folders": self.folders.iter().map(|f| bg::show(f)).collect::<Vec<_>>(),
             "workspace": self.workspace.as_ref().map(|w| bg::show(w)),
             "open": self.files.open.iter().take(300).map(|f| bg::show(f)).collect::<Vec<_>>(),
             "recent": self.recent.iter().map(|f| bg::show(f)).collect::<Vec<_>>(),
-            "groups": groups, "group": self.group, "side": side, "sideWidth": self.side_w, "panelHeight": self.panel_h,
+            "groups": now["groups"], "group": now["group"], "side": side,
+            "layouts": self.layouts,
+            "sideWidth": self.side_w, "panelHeight": self.panel_h,
             "changes": format!("{:?}", self.git_by), "timeline": self.timeline.open, "timelineHeight": self.timeline_h,
             "history": self.history_open, "historyHeight": self.history_h, "allBranches": self.log_all,
             "window": win::placement(self.hwnd),
@@ -3320,6 +3627,7 @@ impl App {
     pub fn restore(&mut self, v: &Value, files: bool) {
         let paths = |v: &Value| v.as_array().into_iter().flatten().filter_map(|p| p.as_str()).map(PathBuf::from).collect::<Vec<_>>();
         self.recent = paths(&v["recent"]);
+        self.layouts = serde_json::from_value(v["layouts"].clone()).unwrap_or_default();
         self.side_w = v["sideWidth"].as_i64().unwrap_or(300) as i32;
         self.panel_h = v["panelHeight"].as_i64().unwrap_or(280) as i32;
         self.timeline.open = v["timeline"] != false;
@@ -3334,35 +3642,20 @@ impl App {
         if files {
             let folders = paths(&v["folders"]);
             if !folders.is_empty() {
+                // Files of before this was kept for each project.
+                if self.layouts.is_empty() {
+                    (self.folders, self.workspace) = (folders.clone(), v["workspace"].as_str().map(PathBuf::from));
+                    let key = self.layout_key();
+                    (self.folders, self.workspace) = (vec![], None);
+                    self.keep_layout(key, json!({"groups": v["groups"], "group": v["group"]}));
+                }
                 self.open_folder(folders, v["workspace"].as_str().map(PathBuf::from));
                 self.files.open.extend(paths(&v["open"]));
                 self.refresh_tree();
             }
-            for (i, g) in v["groups"].as_array().into_iter().flatten().enumerate() {
-                let tabs = g["tabs"].as_array().cloned().unwrap_or_default();
-                if tabs.is_empty() {
-                    continue;
-                }
-                if i > 0 && !self.groups[0].tabs.is_empty() {
-                    self.groups.push(Group { weight: 1.0, ..Default::default() });
-                }
-                self.group = self.groups.len() - 1;
-                for t in tabs {
-                    let p = PathBuf::from(t["path"].as_str().unwrap_or(""));
-                    if p.is_file()
-                        && let Some(body) = self.body_for(&p)
-                    {
-                        let g = &mut self.groups[self.group];
-                        g.tabs.push(Tab { body, title: file_name(&p), path: Some(p), preview: t["preview"] == true });
-                        g.active = g.tabs.len() - 1;
-                        self.select(Sel::at(t["at"].as_u64().unwrap_or(0) as usize), true);
-                    }
-                }
-                let active = g["active"].as_u64().unwrap_or(0) as usize;
-                let g = &mut self.groups[self.group];
-                g.active = active.min(g.tabs.len().saturating_sub(1));
+            if self.folders.is_empty() {
+                self.open_layout(v);
             }
-            self.group = (v["group"].as_u64().unwrap_or(0) as usize).min(self.groups.len() - 1);
             if v["side"].is_null() && !v["folders"].is_null() {
                 self.side = None;
             }
@@ -3395,8 +3688,7 @@ impl App {
         self.save_session();
         self.terms.clear();
         self.clients.clear();
-        let webs: Vec<u32> = self.webs().map(|w| w.id).collect();
-        webs.into_iter().for_each(web::close);
+        self.webs().for_each(|w| self.close_web(w));
         true
     }
 

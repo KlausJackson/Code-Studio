@@ -8,6 +8,7 @@ mod doc;
 #[cfg(debug_assertions)]
 mod drive;
 mod editor;
+mod excel;
 mod ext;
 mod gfx;
 mod git;
@@ -24,6 +25,8 @@ mod llama;
 mod lsp;
 mod market;
 mod media;
+mod office;
+mod pack;
 mod pio;
 mod project;
 mod projects;
@@ -38,6 +41,7 @@ mod ui;
 mod view;
 mod web;
 mod win;
+mod word;
 mod xml;
 
 use app::{App, Focus};
@@ -243,7 +247,10 @@ extern "system" fn window_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_SETFOCUS => {
             // A page keeps the keyboard when the window comes back.
             bg::post(|app| {
+                // A click that opened a menu also brought the keyboard here, and the menu needs it.
                 if app.focus == Focus::Web
+                    && app.menu.is_none()
+                    && app.palette.is_none()
                     && let Some(app::Tab { body: app::Body::Web(w), .. }) = app.tab()
                 {
                     web::focus(w.id);
@@ -454,6 +461,9 @@ fn main() -> windows::core::Result<()> {
         // Gives dragged files a way in when this runs as administrator.
         let mut app = App::new(hwnd, GetDpiForWindow(hwnd) as f32 / 96.0)?;
         app.secondary = other.is_some();
+        if !app.secondary {
+            office::clean(&data);
+        }
         let mut r = RECT::default();
         GetClientRect(hwnd, &mut r)?;
         app.size = (r.right, r.bottom);

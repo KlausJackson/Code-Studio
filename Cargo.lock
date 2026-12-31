@@ -147,6 +147,7 @@ dependencies = [
  "regex",
  "resvg",
  "ropey",
+ "roxmltree",
  "serde_json",
  "similar",
  "unicode-width",

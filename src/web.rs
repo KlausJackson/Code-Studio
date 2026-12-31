@@ -28,6 +28,8 @@ pub enum Page {
     Site(String),
     /// A page on the internet, where links stay in the tab.
     Web(String),
+    /// Pages in a folder, which run no scripts.
+    Folder(PathBuf),
     /// A page with relative links into a folder.
     Html { html: String, folder: PathBuf },
 }
@@ -51,6 +53,46 @@ thread_local! {
 
 /// Where the copy buttons of a preview lead. Pages there run no scripts, so a button is a link that never leaves.
 const COPY: &str = "https://copy.example/";
+
+/// Where links to files lead, with the whole link as its author wrote it: the web view would take `..` out of it.
+const FILE: &str = "https://file.example/";
+/// Where a preview seems to be, for its pictures and for links written in HTML.
+const HERE: &str = "https://preview.example/";
+
+/// What a link of a preview says when it leads to a file or to a part of the page.
+pub fn local_link(url: &str) -> Option<String> {
+    url.strip_prefix(FILE).or(url.strip_prefix(HERE)).map(plain)
+}
+
+/// Undoes `%20` and the like.
+fn plain(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |i: usize| b.get(i).and_then(|c| (*c as char).to_digit(16));
+        match (b[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The name GitHub gives a heading, for links to it.
+fn slug(title: &str) -> String {
+    title.trim().to_lowercase().chars().filter_map(|c| if c == ' ' { Some('-') } else if c.is_alphanumeric() || c == '-' || c == '_' { Some(c) } else { None }).collect()
+}
+
+pub fn is_markdown(p: &Path) -> bool {
+    p.extension().is_some_and(|e| ["md", "markdown", "mdown"].iter().any(|m| e.eq_ignore_ascii_case(m)))
+}
 
 const DIAGRAM: &str = r#"<!DOCTYPE html><meta charset="utf-8"><style>html,body,iframe{margin:0;border:0;width:100%;height:100%;overflow:hidden;display:block;background:BG}</style>
 <iframe id="f" src="SRC"></iframe><script>
@@ -173,7 +215,7 @@ unsafe fn setup(id: u32, controller: &ICoreWebView2Controller, page: &Page) -> w
                 }
                 bg::post(move |app| match uri.strip_prefix(COPY).map(|n| n.parse()) {
                     Some(n) => app.copy_block(id, n.unwrap_or(usize::MAX)),
-                    None => app.open_link(&uri),
+                    None => app.open_link(id, &uri),
                 });
                 Ok(())
             })),
@@ -204,6 +246,20 @@ unsafe fn setup(id: u32, controller: &ICoreWebView2Controller, page: &Page) -> w
             })),
             &mut token,
         )?;
+        controller.add_ZoomFactorChanged(
+            &ZoomFactorChangedEventHandler::create(Box::new(move |from, _| {
+                let mut f = 1.0;
+                if let Some(c) = from {
+                    c.ZoomFactor(&mut f)?;
+                }
+                bg::post(move |app| {
+                    app.web_zoom.insert(id, f as f32);
+                    app.redraw();
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
         let web3: ICoreWebView2_3 = web.cast()?;
         match page {
             Page::Diagram { app, params } => {
@@ -230,6 +286,11 @@ unsafe fn setup(id: u32, controller: &ICoreWebView2Controller, page: &Page) -> w
                 web.NavigateToString(&HSTRING::from(page))?;
             }
             Page::Url(u) | Page::Site(u) | Page::Web(u) => web.Navigate(&HSTRING::from(u.as_str()))?,
+            Page::Folder(folder) => {
+                s.SetIsScriptEnabled(false)?;
+                web3.SetVirtualHostNameToFolderMapping(&HSTRING::from("office.example"), &HSTRING::from(folder.as_path()), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW)?;
+                web.Navigate(&HSTRING::from("https://office.example/index.html"))?;
+            }
             Page::Html { html, folder } => {
                 // Markdown may hold any HTML, but a preview has no need to run it.
                 s.SetIsScriptEnabled(false)?;
@@ -266,6 +327,33 @@ pub fn set_html(id: u32, html: &str) {
     VIEWS.with_borrow(|v| {
         if let Some(Slot::Ready(v)) = v.get(&id) {
             let _ = unsafe { v.web.NavigateToString(&HSTRING::from(html)) };
+        }
+    });
+}
+
+pub fn has(id: u32) -> bool {
+    VIEWS.with_borrow(|v| v.contains_key(&id))
+}
+
+/// Whether the page has its window, though a menu may cover it now.
+pub fn ready(id: u32) -> bool {
+    VIEWS.with_borrow(|v| matches!(v.get(&id), Some(Slot::Ready(_))))
+}
+
+pub fn zoom(id: u32, to: f64) {
+    // It tells its new size at once, and that asks for the views again.
+    let c = VIEWS.with_borrow(|v| if let Some(Slot::Ready(v)) = v.get(&id) { Some(v.controller.clone()) } else { None });
+    if let Some(c) = c {
+        let _ = unsafe { c.SetZoomFactor(to) };
+    }
+}
+
+/// Brings a heading into view. The page itself runs no scripts, but the editor may.
+pub fn scroll_to(id: u32, part: &str) {
+    let js = format!("(n=>{{const e=document.getElementById(n)||document.getElementById(n.toLowerCase())||document.getElementsByName(n)[0];if(e)e.scrollIntoView();else if(!n)scrollTo(0,0)}})({})", json!(part));
+    VIEWS.with_borrow(|v| {
+        if let Some(Slot::Ready(v)) = v.get(&id) {
+            let _ = unsafe { v.web.ExecuteScript(&HSTRING::from(js), &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())))) };
         }
     });
 }
@@ -409,7 +497,32 @@ pub fn markdown(text: &str, c: &Css) -> String {
     use pulldown_cmark::{Event, Tag, TagEnd, html};
     let mut body = String::new();
     let mut blocks = 0;
-    let with_buttons = events(text).flat_map(|e| match e {
+    let mut all: Vec<Event> = events(text).collect();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for i in 0..all.len() {
+        if !matches!(&all[i], Event::Start(Tag::Heading { id: None, .. })) {
+            continue;
+        }
+        let title: String = all[i..].iter().take_while(|e| !matches!(e, Event::End(TagEnd::Heading(_)))).filter_map(|e| if let Event::Text(t) | Event::Code(t) = e { Some(&**t) } else { None }).collect();
+        let name = slug(&title);
+        let n = seen.entry(name.clone()).or_default();
+        let name = if *n == 0 { name } else { format!("{name}-{n}") };
+        *n += 1;
+        if let Event::Start(Tag::Heading { id, .. }) = &mut all[i] {
+            *id = Some(name.into());
+        }
+    }
+    for e in &mut all {
+        if let Event::Start(Tag::Link { dest_url, .. }) = e
+            && !dest_url.starts_with("//")
+            && !dest_url.split(['/', '#', '?']).next().unwrap_or("").contains(':')
+        {
+            // Written once more as one plain word, so that the link comes back as it is here.
+            let whole: String = plain(dest_url).bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            *dest_url = format!("{FILE}{whole}").into();
+        }
+    }
+    let with_buttons = all.into_iter().flat_map(|e| match e {
         Event::Start(Tag::CodeBlock(_)) => {
             blocks += 1;
             [Some(Event::Html(format!("<div class=block><a class=copy title='Copy this code' href='{COPY}{}'>Copy</a>", blocks - 1).into())), Some(e)]
@@ -444,6 +557,16 @@ mod tests {
         let h = markdown(t, &Css { bg: 0, fg: 0, link: 0, code: 0, line: 0, size: 16.0 });
         assert_eq!(h.matches("class=copy ").count(), h.matches("<pre>").count());
         assert!(h.contains("href='https://copy.example/0'>Copy</a>\n<pre><code class=\"language-sh\">a &lt;b&gt;"), "{h}");
+    }
+
+    #[test]
+    fn links_in_previews() {
+        let h = markdown("# Một `x` & Two!\n# A\n# A\n[a](../b%20c.md#d) [b](#một-x--two) [c](https://x.org/a) [d](mailto:a@b.c) ![p](docs/p.png)\n", &Css { bg: 0, fg: 0, link: 0, code: 0, line: 0, size: 16.0 });
+        assert!(h.contains("id=\"một-x--two\"") && h.contains("id=\"a\"") && h.contains("id=\"a-1\""), "{h}");
+        let links: Vec<Option<String>> = h.split("href=\"").skip(1).map(|l| local_link(l.split('"').next().unwrap())).collect();
+        assert_eq!(links, [Some("../b c.md#d".into()), Some("#một-x--two".into()), None, None]);
+        assert!(h.contains("src=\"docs/p.png\""));
+        assert_eq!(local_link("https://preview.example/docs/a%20b"), Some("docs/a b".into()));
     }
 
     #[test]
