@@ -566,7 +566,7 @@ pub struct App {
     /// The icons at the left, as numbers of `BAR`.
     pub icon_rects: Vec<(Rect, usize)>,
     pub boxes: HashMap<Field, crate::ui::TextBox>,
-    pub web_at: HashMap<u32, (Rect, bool, bool)>,
+    pub web_at: HashMap<u32, (Rect, bool, bool, Vec<Rect>)>,
     /// How large the pages show themselves; those not here, as they are.
     pub web_zoom: HashMap<u32, f32>,
     pub packing: Option<crate::pack::Packing>,
@@ -2981,6 +2981,9 @@ impl App {
             self.group = g;
             self.focus = Focus::Web;
             self.menu = None;
+            if let Some(c) = self.palette.take().and_then(|p| p.cancel) {
+                c(self);
+            }
             self.redraw();
         }
     }

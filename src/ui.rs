@@ -581,27 +581,30 @@ impl App {
         self.hit_cursor(c);
     }
 
-    /// Pages are windows of their own and cover what is drawn here, so they give way to menus.
+    /// Pages are windows of their own and cover what is drawn here, so they leave the places of menus,
+    /// notifications and the like free.
     fn place_webs(&mut self) {
-        // They also give way to what is dragged over them, and while their size changes. A press on the text is no reason:
+        // They disappear for what is dragged over them, and while their size changes. A press on the text is no reason:
         // a PDF would flicker with every click beside it.
         let away = matches!(self.drag, Some(Drag::Tab { moved: true, .. } | Drag::File { moved: true, .. } | Drag::SideWidth | Drag::PanelHeight | Drag::Split(_)));
         let mut all = vec![];
         for g in &self.groups {
             for (i, t) in g.tabs.iter().enumerate() {
                 if let Body::Web(w) = &t.body {
-                    let free = !self.over.iter().any(|o| { let a = o.and(&g.text); a.w > 0 && a.h > 0 });
-                    all.push((w.id, g.text, i == g.active && free && !away, i != g.active));
+                    let covers = |o: &Rect| { let a = o.and(&g.text); a.w > 0 && a.h > 0 };
+                    let holes: Vec<Rect> = self.over.iter().filter(|o| covers(o)).map(|o| o.and(&g.text)).collect();
+                    all.push((w.id, g.text, i == g.active && !away, i != g.active, holes));
                 }
             }
         }
-        for (id, r, show, sleep) in all {
+        for (id, r, show, sleep, holes) in all {
             if show && self.webs().any(|w| w.id == id && w.wait) {
                 bg::post(move |app| app.start_web(id));
             }
-            if self.web_at.get(&id) != Some(&(r, show, sleep)) {
-                self.web_at.insert(id, (r, show, sleep));
-                web::place(id, r, show, sleep);
+            let place = (r, show, sleep, holes);
+            if self.web_at.get(&id) != Some(&place) {
+                web::place(id, r, show, sleep, &place.3);
+                self.web_at.insert(id, place);
             }
         }
     }

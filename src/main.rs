@@ -297,6 +297,12 @@ extern "system" fn window_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_RBUTTONDOWN => {
             let (x, y) = place(l);
+            // Taken from a page, so that a click on the page is noticed and closes the menu.
+            unsafe {
+                if GetFocus() != h {
+                    _ = SetFocus(Some(h));
+                }
+            }
             with(|app| app.mouse_right(x, y));
             zero
         }
@@ -412,6 +418,27 @@ fn arguments() -> (Vec<PathBuf>, bool) {
     (files, new)
 }
 
+/// Where the window opens: where it was, or in the middle of the main screen. Always all of it on the screen.
+fn opening(at: Option<RECT>, beside: bool) -> (i32, i32, i32, i32) {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut dpi = (96, 96);
+    unsafe {
+        let m = at.map_or_else(|| MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), |r| MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST));
+        if !GetMonitorInfoW(m, &mut info).as_bool() {
+            return (CW_USEDEFAULT, CW_USEDEFAULT, 1500, 950);
+        }
+        _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dpi.0, &mut dpi.1);
+    }
+    let area = info.rcWork;
+    let (aw, ah) = (area.right - area.left, area.bottom - area.top);
+    let scaled = |n: i32| n * dpi.0 as i32 / 96;
+    let (w, h) = at.map_or((scaled(1300), scaled(820)), |r| (r.right - r.left, r.bottom - r.top));
+    let (w, h) = (w.min(aw), h.min(ah));
+    let (x, y) = at.map_or((area.left + (aw - w) / 2, area.top + (ah - h) / 2), |r| (r.left, r.top));
+    let step = if beside && at.is_some() { 40 } else { 0 };
+    ((x + step).clamp(area.left, area.right - w), (y + step).clamp(area.top, area.bottom - h), w, h)
+}
+
 fn main() -> windows::core::Result<()> {
     let data = app::data_dir();
     {
@@ -453,8 +480,7 @@ fn main() -> windows::core::Result<()> {
         let at = num("x").zip(num("y")).zip(num("w").zip(num("h"))).map(|((x, y), (w, h))| RECT { left: x, top: y, right: x + w.max(500), bottom: y + h.max(350) });
         // The screen it was on may be gone.
         let at = at.filter(|r| !MonitorFromRect(r, MONITOR_DEFAULTTONULL).is_invalid());
-        let (x, y, cw, ch) = at.map_or((CW_USEDEFAULT, CW_USEDEFAULT, 1500, 950), |r| (r.left, r.top, r.right - r.left, r.bottom - r.top));
-        let (x, y) = if new && other.is_some() && at.is_some() { (x + 40, y + 40) } else { (x, y) };
+        let (x, y, cw, ch) = opening(at, new && other.is_some());
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), &class, windows::core::w!("Code Studio"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, cw, ch, None, None, Some(instance.into()), None)?;
         bg::set_window(hwnd);
         DragAcceptFiles(hwnd, true);

@@ -11,9 +11,13 @@ use std::{
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
     Win32::{
-        Foundation::{E_POINTER, HWND, RECT},
+        Foundation::{E_POINTER, HWND, POINT, RECT},
+        Graphics::Gdi::{ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn},
         System::Com::CoTaskMemFree,
-        UI::Input::KeyboardAndMouse::GetKeyState,
+        UI::{
+            Input::KeyboardAndMouse::GetKeyState,
+            WindowsAndMessaging::{GW_CHILD, GW_HWNDNEXT, GetWindow, GetWindowRect},
+        },
     },
     core::{HSTRING, Interface, PCWSTR, PWSTR},
 };
@@ -35,6 +39,7 @@ pub enum Page {
 }
 
 struct View {
+    window: Option<HWND>,
     controller: ICoreWebView2Controller,
     web: ICoreWebView2,
     /// Sleeps while nobody sees it.
@@ -42,7 +47,7 @@ struct View {
 }
 
 enum Slot {
-    Starting { rect: Rect, visible: bool },
+    Starting { rect: Rect, visible: bool, holes: Vec<Rect> },
     Ready(View),
 }
 
@@ -124,7 +129,7 @@ fn taken(p: PWSTR) -> String {
 }
 
 pub fn open(id: u32, window: HWND, data: &Path, page: Page, rect: Rect) {
-    VIEWS.with_borrow_mut(|v| v.insert(id, Slot::Starting { rect, visible: true }));
+    VIEWS.with_borrow_mut(|v| v.insert(id, Slot::Starting { rect, visible: true, holes: vec![] }));
     if let Some(e) = ENVIRONMENT.with_borrow(|e| e.clone()) {
         return create(id, window, &e, page);
     }
@@ -163,9 +168,9 @@ fn create(id: u32, window: HWND, env: &ICoreWebView2Environment, page: Page) {
         }
         match unsafe { setup(id, &controller, &page) } {
             Ok(web) => {
-                let old = VIEWS.with_borrow_mut(|v| v.insert(id, Slot::Ready(View { controller, web, sleeps: !matches!(page, Page::Site(_)) })));
-                if let Some(Slot::Starting { rect, visible }) = old {
-                    place(id, rect, visible, !visible);
+                let old = VIEWS.with_borrow_mut(|v| v.insert(id, Slot::Ready(View { window: window_of(id, &controller), controller, web, sleeps: !matches!(page, Page::Site(_)) })));
+                if let Some(Slot::Starting { rect, visible, holes }) = old {
+                    place(id, rect, visible, !visible, &holes);
                 }
             }
             Err(e) => failed(id, Some(e)),
@@ -374,13 +379,55 @@ pub fn reload(id: u32) {
     });
 }
 
+/// The window a page is in. For a moment it gets a place that no other page has.
+fn window_of(id: u32, c: &ICoreWebView2Controller) -> Option<HWND> {
+    let mut parent = HWND::default();
+    let mut corner = POINT { x: -20000 - id as i32, y: -20000 };
+    unsafe {
+        c.ParentWindow(&mut parent).ok()?;
+        c.SetBounds(RECT { left: corner.x, top: corner.y, right: corner.x + 9, bottom: corner.y + 9 }).ok()?;
+        _ = ClientToScreen(parent, &mut corner);
+        let mut next = GetWindow(parent, GW_CHILD);
+        while let Ok(w) = next {
+            let mut at = RECT::default();
+            _ = GetWindowRect(w, &mut at);
+            if (at.left, at.top) == (corner.x, corner.y) {
+                return Some(w);
+            }
+            next = GetWindow(w, GW_HWNDNEXT);
+        }
+    }
+    None
+}
+
+/// Cuts menus, notifications and the like out of a page, which would cover them: it is a window of its own.
+fn cut(w: HWND, r: Rect, holes: &[Rect]) {
+    unsafe {
+        if holes.is_empty() {
+            SetWindowRgn(w, None, true);
+            return;
+        }
+        let all = CreateRectRgn(0, 0, r.w, r.h);
+        for h in holes {
+            let hole = CreateRectRgn(h.x - r.x, h.y - r.y, h.right() - r.x, h.bottom() - r.y);
+            CombineRgn(Some(all), Some(all), Some(hole), RGN_DIFF);
+            _ = DeleteObject(hole.into());
+        }
+        // The window owns the region from now on.
+        SetWindowRgn(w, Some(all), true);
+    }
+}
+
 /// Shows or hides a page. With `sleep` it also stops working, which makes it draw itself anew later.
-pub fn place(id: u32, r: Rect, show: bool, sleep: bool) {
+pub fn place(id: u32, r: Rect, show: bool, sleep: bool, holes: &[Rect]) {
     VIEWS.with_borrow_mut(|v| match v.get_mut(&id) {
-        Some(Slot::Starting { rect, visible }) => (*rect, *visible) = (r, show),
+        Some(Slot::Starting { rect, visible, holes: old }) => (*rect, *visible, *old) = (r, show, holes.to_vec()),
         Some(Slot::Ready(v)) => unsafe {
             let _ = v.controller.SetBounds(RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() });
             let _ = v.controller.SetIsVisible(show);
+            if let Some(w) = v.window {
+                cut(w, r, holes);
+            }
             if v.sleeps && (show || sleep) && let Ok(w) = v.web.cast::<ICoreWebView2_3>() {
                 // A hidden page gives its processor time back.
                 let _ = if show { w.Resume() } else { w.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())))) };
